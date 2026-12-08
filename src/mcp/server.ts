@@ -1,0 +1,197 @@
+#!/usr/bin/env node
+/**
+ * Zero-dependency JSON-RPC 2.0 MCP stdio server for Live Compact.
+ *
+ * Works identically across all 5 clients:
+ * - Claude Code CLI, Claude Desktop (Code / Chat / Cowork)
+ * - Codex CLI, Codex Desktop
+ * - Antigravity (AGY App / CLI / IDE)
+ * - Magpie Library / MCP Router
+ *
+ * Tools exposed:
+ * - live_compact_recall(ref_id, pattern?, start_line?, limit?)
+ * - live_compact_status()
+ */
+
+import { createInterface } from "node:readline";
+import { resolveConfig } from "../core/config.js";
+import { ShadowStore } from "../core/shadow.js";
+
+interface JsonRpcRequest {
+  jsonrpc?: string;
+  id?: string | number | null;
+  method?: string;
+  params?: Record<string, unknown>;
+}
+
+const TOOL_DEFINITIONS = [
+  {
+    name: "live_compact_recall",
+    description:
+      "Recall exact archived original text omitted by a live-compact checkpoint card. Supports regex filtering and line pagination so large outputs do not flood context again.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ref_id: {
+          type: "string",
+          description: "The reference ID shown in the live-compact checkpoint card (e.g. cut_xxx or agy_xxx).",
+        },
+        pattern: {
+          type: "string",
+          description: "Optional case-insensitive regular expression to filter matching lines.",
+        },
+        start_line: {
+          type: "integer",
+          minimum: 1,
+          description: "1-based starting line number when paginating (default: 1).",
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 400,
+          description: "Maximum number of lines to return (default: 120, max: 400).",
+        },
+      },
+      required: ["ref_id"],
+    },
+  },
+  {
+    name: "live_compact_status",
+    description:
+      "Inspect Live Compact statistics: total cuts, saved tokens, cache hit rate, and recent session ledgers.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+    },
+  },
+];
+
+function formatJsonRpcResult(id: string | number | null, result: unknown): string {
+  return JSON.stringify({ jsonrpc: "2.0", id, result });
+}
+
+function formatJsonRpcError(
+  id: string | number | null,
+  code: number,
+  message: string,
+): string {
+  return JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } });
+}
+
+export function handleMcpRequest(req: JsonRpcRequest, store: ShadowStore): string | null {
+  const id = req.id ?? null;
+  const method = req.method || "";
+
+  if (method === "notifications/initialized" || method === "notifications/cancelled") {
+    return null;
+  }
+
+  if (method === "initialize") {
+    return formatJsonRpcResult(id, {
+      protocolVersion: "2024-11-05",
+      capabilities: { tools: {} },
+      serverInfo: { name: "live-compact-mcp", version: "0.1.0" },
+    });
+  }
+
+  if (method === "ping") {
+    return formatJsonRpcResult(id, {});
+  }
+
+  if (method === "tools/list") {
+    return formatJsonRpcResult(id, { tools: TOOL_DEFINITIONS });
+  }
+
+  if (method === "tools/call") {
+    const params = req.params ?? {};
+    const name = String(params.name || "");
+    const args = (params.arguments ?? {}) as Record<string, unknown>;
+
+    if (name === "live_compact_recall") {
+      const refId = String(args.ref_id || "");
+      const pattern = typeof args.pattern === "string" && args.pattern.trim() ? args.pattern : undefined;
+      const startLine = typeof args.start_line === "number" ? args.start_line : undefined;
+      const limit = typeof args.limit === "number" ? args.limit : undefined;
+
+      const res = store.recall({ refId, pattern, startLine, limit });
+      if (!res.ok) {
+        return formatJsonRpcResult(id, {
+          isError: true,
+          content: [{ type: "text", text: `[live_compact_recall:${res.status}] ${res.message || "not found"}` }],
+        });
+      }
+
+      const header = `[live_compact_recall ref_id=${res.refId} lines=${res.returnedLines}/${res.totalLines} start=${res.startLine}]`;
+      return formatJsonRpcResult(id, {
+        content: [{ type: "text", text: `${header}\n${res.content || ""}` }],
+      });
+    }
+
+    if (name === "live_compact_status") {
+      const stats = store.readStats();
+      const ledgers = store.listLedgers().slice(0, 10).map((l) => ({
+        sessionKey: l.sessionKey,
+        protocol: l.protocol,
+        cuts: l.cuts.length,
+        savedTokens: l.cuts.reduce((acc, c) => acc + c.savedTokens, 0),
+        updatedAt: l.updatedAt,
+      }));
+      const cacheHitRate =
+        stats.totalInputTokens > 0
+          ? `${((stats.totalCacheReadTokens / stats.totalInputTokens) * 100).toFixed(1)}%`
+          : "N/A";
+
+      return formatJsonRpcResult(id, {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(
+              {
+                shadowDir: store.rootDir,
+                cacheHitRate,
+                stats,
+                recentSessions: ledgers,
+              },
+              null,
+              2,
+            ),
+          },
+        ],
+      });
+    }
+
+    return formatJsonRpcError(id, -32601, `Unknown tool: ${name}`);
+  }
+
+  if (req.id === undefined) return null;
+  return formatJsonRpcError(id, -32601, `Method not found: ${method}`);
+}
+
+export function startMcpStdioServer(): void {
+  const cfg = resolveConfig();
+  const store = new ShadowStore(cfg.shadowDir, cfg.shadowMaxBytes);
+
+  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  rl.on("line", (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    try {
+      const req = JSON.parse(trimmed) as JsonRpcRequest;
+      const response = handleMcpRequest(req, store);
+      if (response) process.stdout.write(`${response}\n`);
+    } catch {
+      process.stdout.write(`${formatJsonRpcError(null, -32700, "Parse error")}\n`);
+    }
+  });
+}
+
+// Execute when invoked directly as CLI binary
+const isMain =
+  typeof process.argv[1] === "string" &&
+  (process.argv[1].endsWith("server.js") ||
+    process.argv[1].endsWith("server.ts") ||
+    process.argv[1].endsWith("live-compact-mcp"));
+
+if (isMain) {
+  startMcpStdioServer();
+}

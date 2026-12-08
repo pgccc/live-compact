@@ -1,0 +1,158 @@
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
+import type { EngineMode, LiveCompactConfig } from "./types.js";
+
+export const DEFAULT_CONFIG: LiveCompactConfig = {
+  enabled: true,
+  minTokens: 20_000,
+  chunkMin: 1_000,
+  chunkMax: 32_000,
+  pointerTokens: 32_000,
+  keepRounds: 3,
+  stopTokens: 650_000,
+  urgentTokens: 48_000,
+  maxCutsPerTurn: 3,
+  engine: "auto",
+  shadowDir: join(homedir(), ".live-compact"),
+  shadowMaxBytes: 256 * 1024 * 1024,
+  agyIngressMinTokens: 8_000,
+};
+
+function parsePositiveInt(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+    return Math.floor(value);
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return undefined;
+    const n = Number(trimmed);
+    if (Number.isFinite(n) && n > 0) return Math.floor(n);
+  }
+  return undefined;
+}
+
+function parseBool(value: unknown): boolean | undefined {
+  if (typeof value === "boolean") return value;
+  if (typeof value === "string") {
+    const v = value.trim().toLowerCase();
+    if (v === "1" || v === "true" || v === "on" || v === "yes") return true;
+    if (v === "0" || v === "false" || v === "off" || v === "no") return false;
+  }
+  return undefined;
+}
+
+function parseEngine(value: unknown): "auto" | EngineMode | undefined {
+  if (typeof value !== "string") return undefined;
+  const v = value.trim().toLowerCase();
+  if (v === "auto" || v === "cloud" || v === "local") return v;
+  return undefined;
+}
+
+export interface PartialConfigInput {
+  enabled?: unknown;
+  minTokens?: unknown;
+  chunkMin?: unknown;
+  chunkMax?: unknown;
+  pointerTokens?: unknown;
+  keepRounds?: unknown;
+  stopTokens?: unknown;
+  urgentTokens?: unknown;
+  maxCutsPerTurn?: unknown;
+  engine?: unknown;
+  shadowDir?: unknown;
+  shadowMaxBytes?: unknown;
+  shadowMaxMb?: unknown;
+  agyIngressMinTokens?: unknown;
+}
+
+/**
+ * Precedence: explicit options > environment variables > defaults.
+ * Mirrors dsh-live-compact's SPINE_* variables plus LIVE_COMPACT_* aliases.
+ */
+export function resolveConfig(
+  explicit: PartialConfigInput = {},
+  env: NodeJS.ProcessEnv = process.env,
+): LiveCompactConfig {
+  const envEnabled = parseBool(env.LIVE_COMPACT_ENABLED);
+  const explicitEnabled = parseBool(explicit.enabled);
+
+  const chunkMax =
+    parsePositiveInt(explicit.chunkMax) ??
+    parsePositiveInt(env.LIVE_COMPACT_CHUNK_MAX ?? env.SPINE_CHUNK_MAX) ??
+    DEFAULT_CONFIG.chunkMax;
+
+  const pointerTokens =
+    parsePositiveInt(explicit.pointerTokens) ??
+    parsePositiveInt(env.LIVE_COMPACT_POINTER_TOKENS ?? env.SPINE_POINTER_TOKENS) ??
+    chunkMax;
+
+  const explicitShadowBytes =
+    parsePositiveInt(explicit.shadowMaxBytes) ??
+    (parsePositiveInt(explicit.shadowMaxMb) !== undefined
+      ? parsePositiveInt(explicit.shadowMaxMb)! * 1024 * 1024
+      : undefined);
+
+  const envShadowBytes =
+    parsePositiveInt(env.LIVE_COMPACT_SHADOW_MAX_BYTES ?? env.SPINE_SHADOW_MAX_BYTES) ??
+    (parsePositiveInt(env.LIVE_COMPACT_SHADOW_MAX_MB ?? env.SPINE_SHADOW_MAX_MB) !== undefined
+      ? parsePositiveInt(env.LIVE_COMPACT_SHADOW_MAX_MB ?? env.SPINE_SHADOW_MAX_MB)! * 1024 * 1024
+      : undefined);
+
+  const rawDir =
+    (typeof explicit.shadowDir === "string" && explicit.shadowDir.trim()) ||
+    (env.LIVE_COMPACT_DIR?.trim() || env.SPINE_SHADOW_DIR?.trim()) ||
+    DEFAULT_CONFIG.shadowDir;
+
+  const shadowDir = rawDir.startsWith("~/")
+    ? resolve(homedir(), rawDir.slice(2))
+    : resolve(rawDir);
+
+  const keepRounds = Math.max(
+    1,
+    parsePositiveInt(explicit.keepRounds) ??
+      parsePositiveInt(env.LIVE_COMPACT_KEEP_ROUNDS ?? env.SPINE_KEEP_ROUNDS) ??
+      DEFAULT_CONFIG.keepRounds,
+  );
+
+  return {
+    enabled: explicitEnabled ?? envEnabled ?? DEFAULT_CONFIG.enabled,
+    minTokens:
+      parsePositiveInt(explicit.minTokens) ??
+      parsePositiveInt(env.LIVE_COMPACT_MIN_TOKENS ?? env.SPINE_MIN_TOKENS) ??
+      DEFAULT_CONFIG.minTokens,
+    chunkMin:
+      parsePositiveInt(explicit.chunkMin) ??
+      parsePositiveInt(env.LIVE_COMPACT_CHUNK_MIN ?? env.SPINE_CHUNK_MIN) ??
+      DEFAULT_CONFIG.chunkMin,
+    chunkMax,
+    pointerTokens,
+    keepRounds,
+    stopTokens:
+      parsePositiveInt(explicit.stopTokens) ??
+      parsePositiveInt(env.LIVE_COMPACT_STOP_TOKENS) ??
+      DEFAULT_CONFIG.stopTokens,
+    urgentTokens:
+      parsePositiveInt(explicit.urgentTokens) ??
+      parsePositiveInt(env.LIVE_COMPACT_URGENT_TOKENS) ??
+      DEFAULT_CONFIG.urgentTokens,
+    maxCutsPerTurn: Math.max(
+      1,
+      Math.min(
+        8,
+        parsePositiveInt(explicit.maxCutsPerTurn) ??
+          parsePositiveInt(env.LIVE_COMPACT_MAX_CUTS) ??
+          DEFAULT_CONFIG.maxCutsPerTurn,
+      ),
+    ),
+    engine:
+      parseEngine(explicit.engine) ??
+      parseEngine(env.LIVE_COMPACT_ENGINE ?? env.SPINE_ENGINE) ??
+      DEFAULT_CONFIG.engine,
+    shadowDir,
+    shadowMaxBytes: explicitShadowBytes ?? envShadowBytes ?? DEFAULT_CONFIG.shadowMaxBytes,
+    agyIngressMinTokens:
+      parsePositiveInt(explicit.agyIngressMinTokens) ??
+      parsePositiveInt(env.LIVE_COMPACT_AGY_MIN_TOKENS) ??
+      DEFAULT_CONFIG.agyIngressMinTokens,
+  };
+}

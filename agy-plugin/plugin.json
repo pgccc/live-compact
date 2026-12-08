@@ -1,0 +1,7 @@
+{
+  "name": "live-compact",
+  "version": "0.1.0",
+  "description": "Ingress compaction for oversized tool outputs + live_compact_recall MCP tool for Antigravity (AGY).",
+  "hooks": "./hooks.json",
+  "mcp": "./mcp_config.json"
+}

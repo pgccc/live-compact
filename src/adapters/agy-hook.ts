@@ -1,0 +1,224 @@
+#!/usr/bin/env node
+/**
+ * Antigravity (AGY) 1P Hook Adapter (`PostToolUse` with `overwriteResult`).
+ *
+ * When AGY runs on Magpie / Enterprise Gateway (`openai` or `gemini` wire protocol),
+ * it automatically gets full Tier 1 delayed Live Compact via the gateway hook/proxy.
+ *
+ * When AGY runs on 1P Google Sign-In (no gateway), this official `hooks.json` PostToolUse
+ * handler provides Tier 2 Ingress Compact:
+ * 1. Receives PostToolUse payload on stdin (toolCall.id, toolCall.name, toolCall.args, error, transcriptPath, conversationId).
+ * 2. If the tool failed (`error` present), immediately returns `{}` (never touch failures).
+ * 3. Reads `transcript_full.jsonl` beside `transcriptPath` to locate the completed tool output for `toolCall.id`.
+ * 4. If output is non-error and exceeds `agyIngressMinTokens` (default 8,000 tokens):
+ *    - Writes fail-closed SHA-256 verified backup to ShadowStore.
+ *    - Returns `{ "overwriteResult": "<deterministic ingress card + ref_id>" }` so model sees compact summary
+ *      and can call `live_compact_recall(ref_id)` for exact lines.
+ * 5. Because replacement occurs before entering history, prefix cache remains 100% stable across future turns.
+ */
+
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { resolveConfig, type PartialConfigInput } from "../core/config.js";
+import { buildSingleToolIngressCard } from "../core/plan.js";
+import { generateRefId, ShadowStore } from "../core/shadow.js";
+import { estimateTextTokens } from "../core/tokens.js";
+
+export interface AgyPostToolUseInput {
+  conversationId?: string;
+  transcriptPath?: string;
+  stepIdx?: number;
+  error?: string;
+  toolCall?: {
+    id?: string;
+    name?: string;
+    args?: Record<string, unknown>;
+  };
+}
+
+export interface AgyPostToolUseOutput {
+  overwriteResult?: string;
+}
+
+const SKIP_TOOLS = new Set([
+  "live_compact_recall",
+  "live_compact_status",
+  "update_focus",
+  "update_steps",
+  "ask_question",
+]);
+
+function extractCommandArg(args?: Record<string, unknown>): string {
+  if (!args || typeof args !== "object") return "";
+  for (const k of ["CommandLine", "Path", "command", "path", "query", "url"]) {
+    const v = args[k];
+    if (typeof v === "string" && v.trim()) return v.trim();
+  }
+  return "";
+}
+
+/**
+ * Search `transcript_full.jsonl` (falling back to `transcriptPath`) from the tail
+ * for the tool output matching `toolCallId` or `stepIdx`.
+ */
+export function findToolOutputInTranscript(
+  transcriptPath: string | undefined,
+  toolCallId: string,
+  stepIdx?: number,
+): string | null {
+  if (!transcriptPath) return null;
+  const fullCandidate = join(dirname(transcriptPath), "transcript_full.jsonl");
+  const target = existsSync(fullCandidate)
+    ? fullCandidate
+    : existsSync(transcriptPath)
+      ? transcriptPath
+      : null;
+  if (!target) return null;
+
+  let raw: string;
+  try {
+    raw = readFileSync(target, "utf8");
+  } catch {
+    return null;
+  }
+
+  const lines = raw.trim().split("\n");
+  // Scan from newest entries backwards
+  for (let i = lines.length - 1; i >= Math.max(0, lines.length - 60); i -= 1) {
+    let entry: Record<string, unknown>;
+    try {
+      entry = JSON.parse(lines[i]!) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+
+    const matchByStep = typeof stepIdx === "number" && entry.step_index === stepIdx;
+    const contentStr = typeof entry.content === "string" ? entry.content : "";
+    const rawStr = lines[i]!;
+
+    if (matchByStep && contentStr.length > 0) {
+      return contentStr;
+    }
+
+    if (toolCallId && rawStr.includes(toolCallId)) {
+      if (contentStr.length > 0) return contentStr;
+      // Check nested tool_calls/tool_results arrays if present
+      for (const field of ["tool_results", "tool_calls", "output", "result"]) {
+        const val = entry[field];
+        if (typeof val === "string" && val.length > 0) return val;
+        if (Array.isArray(val)) {
+          for (const item of val) {
+            if (item && typeof item === "object") {
+              const rec = item as Record<string, unknown>;
+              if (rec.id === toolCallId || rec.tool_call_id === toolCallId) {
+                const text = rec.output ?? rec.result ?? rec.content;
+                if (typeof text === "string" && text.length > 0) return text;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+export function processAgyPostToolUse(
+  input: AgyPostToolUseInput,
+  options: PartialConfigInput = {},
+): AgyPostToolUseOutput {
+  const cfg = resolveConfig(options);
+  if (!cfg.enabled) return {};
+
+  // Never alter errored tool outputs
+  if (input.error && input.error.trim().length > 0) return {};
+
+  const toolName = input.toolCall?.name || "";
+  const toolCallId = input.toolCall?.id || "";
+  if (!toolName || SKIP_TOOLS.has(toolName)) return {};
+
+  const output = findToolOutputInTranscript(input.transcriptPath, toolCallId, input.stepIdx);
+  if (!output) return {};
+
+  const originalTokens = estimateTextTokens(output);
+  if (originalTokens < cfg.agyIngressMinTokens) return {};
+
+  const refId = generateRefId("agy");
+  const command = extractCommandArg(input.toolCall?.args);
+  const card = buildSingleToolIngressCard({
+    toolName,
+    command,
+    toolCallId,
+    text: output,
+    refId,
+    originalTokens,
+  });
+
+  if (!card.ok || !card.text) return {};
+  if (estimateTextTokens(card.text) >= originalTokens) return {};
+
+  const store = new ShadowStore(cfg.shadowDir, cfg.shadowMaxBytes);
+  const sessionKey = `agy:${input.conversationId || "default"}`;
+  const backup = store.writeBackup(sessionKey, refId, output, {
+    protocol: "agy-hook",
+    agent: "agy",
+    toolName,
+    toolCallId,
+    command,
+    originalTokens,
+  });
+
+  if (!backup.ok) {
+    // Fail-closed: backup failed -> keep original output untouched
+    return {};
+  }
+
+  const savedTokens = Math.max(0, originalTokens - estimateTextTokens(card.text));
+  store.recordRequestStats({
+    agent: "agy",
+    modified: true,
+    newCuts: 1,
+    replayedCuts: 0,
+    savedTokens,
+  });
+  store.appendCutLog({
+    sessionKey,
+    protocol: "agy-hook",
+    agent: "agy",
+    refId,
+    toolName,
+    toolCallId,
+    originalTokens,
+    savedTokens,
+  });
+
+  return { overwriteResult: card.text };
+}
+
+async function runFromStdin(): Promise<void> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+  }
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  if (!raw) {
+    process.stdout.write("{}\n");
+    return;
+  }
+  try {
+    const input = JSON.parse(raw) as AgyPostToolUseInput;
+    const output = processAgyPostToolUse(input);
+    process.stdout.write(`${JSON.stringify(output)}\n`);
+  } catch {
+    process.stdout.write("{}\n");
+  }
+}
+
+const isMain =
+  typeof process.argv[1] === "string" &&
+  (process.argv[1].endsWith("agy-hook.js") || process.argv[1].endsWith("agy-hook.ts"));
+
+if (isMain) {
+  void runFromStdin();
+}
