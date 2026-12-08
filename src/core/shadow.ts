@@ -25,7 +25,7 @@ import {
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { sha256Hex } from "./tokens.js";
-import type { GlobalStats, ProtocolKind, SessionLedger, UsageObservation } from "./types.js";
+import type { CutRecord, GlobalStats, ProtocolKind, SessionLedger, UsageObservation } from "./types.js";
 
 const CUTS_LOG_MAX_BYTES = 1024 * 1024; // 1 MiB cap for cuts.jsonl
 
@@ -108,6 +108,69 @@ export function generateRefId(prefix = "cut"): string {
   return `${prefix}_${Date.now().toString(36)}_${randomBytes(4).toString("hex")}`;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function readJsonRecord(path: string): Record<string, unknown> | undefined {
+  try {
+    const value: unknown = JSON.parse(readFileSync(path, "utf8"));
+    return isRecord(value) ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function isReplayableCut(value: unknown): value is CutRecord {
+  return isRecord(value) &&
+    typeof value.spanHash === "string" &&
+    typeof value.prevAnchorHash === "string" &&
+    typeof value.cardText === "string" &&
+    typeof value.spanLength === "number" &&
+    Number.isInteger(value.spanLength) && value.spanLength > 0;
+}
+
+function readLedgerFile(path: string): SessionLedger | undefined {
+  const ledger = readJsonRecord(path);
+  if (!ledger || ledger.version !== 1 || typeof ledger.sessionKey !== "string" ||
+    typeof ledger.createdAt !== "string" || typeof ledger.updatedAt !== "string" ||
+    !Array.isArray(ledger.cuts)) return undefined;
+
+  const { protocol } = ledger;
+  if (protocol !== "anthropic" && protocol !== "responses" &&
+    protocol !== "chat" && protocol !== "gemini") return undefined;
+
+  return {
+    version: 1,
+    sessionKey: ledger.sessionKey,
+    protocol,
+    createdAt: ledger.createdAt,
+    updatedAt: ledger.updatedAt,
+    cuts: ledger.cuts.filter(isReplayableCut),
+  };
+}
+
+function statNumber(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+function normalizeAgentStats(stats?: Record<string, unknown>): GlobalStats["byAgent"][string] {
+  return {
+    requests: statNumber(stats?.requests),
+    cuts: statNumber(stats?.cuts),
+    savedTokens: statNumber(stats?.savedTokens),
+    inputTokens: statNumber(stats?.inputTokens),
+    cacheReadTokens: statNumber(stats?.cacheReadTokens),
+  };
+}
+
+function getAgentStats(stats: GlobalStats, agent: string) {
+  if (Object.hasOwn(stats.byAgent, agent)) return stats.byAgent[agent]!;
+  const bucket = normalizeAgentStats();
+  stats.byAgent = { ...stats.byAgent, [agent]: bucket };
+  return bucket;
+}
+
 export class ShadowStore {
   readonly rootDir: string;
   readonly shadowRoot: string;
@@ -142,19 +205,12 @@ export class ShadowStore {
    */
   private collectActiveRefs(): Set<string> {
     const active = new Set<string>();
-    if (!existsSync(this.ledgerRoot)) return active;
-    try {
-      for (const name of readdirSync(this.ledgerRoot)) {
-        if (!name.endsWith(".json")) continue;
-        try {
-          const parsed = JSON.parse(readFileSync(join(this.ledgerRoot, name), "utf8")) as SessionLedger;
-          const sid = sanitizeSessionId(parsed.sessionKey);
-          for (const cut of parsed.cuts || []) {
-            if (cut.shadowFile) active.add(join(this.shadowRoot, sid, cut.shadowFile));
-          }
-        } catch {}
+    for (const ledger of this.listLedgers()) {
+      const dir = this.sessionShadowDir(ledger.sessionKey);
+      for (const cut of ledger.cuts) {
+        if (typeof cut.shadowFile === "string" && cut.shadowFile) active.add(join(dir, cut.shadowFile));
       }
-    } catch {}
+    }
     return active;
   }
 
@@ -316,15 +372,8 @@ export class ShadowStore {
   }
 
   readLedger(sessionKey: string, protocol: ProtocolKind): SessionLedger {
-    const p = this.ledgerPath(sessionKey);
-    if (existsSync(p)) {
-      try {
-        const parsed = JSON.parse(readFileSync(p, "utf8")) as SessionLedger;
-        if (parsed && parsed.version === 1 && Array.isArray(parsed.cuts)) {
-          return parsed;
-        }
-      } catch {}
-    }
+    const ledger = readLedgerFile(this.ledgerPath(sessionKey));
+    if (ledger?.sessionKey === sessionKey && ledger.protocol === protocol) return ledger;
     const now = new Date().toISOString();
     return {
       version: 1,
@@ -350,10 +399,8 @@ export class ShadowStore {
     try {
       for (const name of readdirSync(this.ledgerRoot)) {
         if (!name.endsWith(".json")) continue;
-        try {
-          const parsed = JSON.parse(readFileSync(join(this.ledgerRoot, name), "utf8")) as SessionLedger;
-          if (parsed && parsed.version === 1) out.push(parsed);
-        } catch {}
+        const ledger = readLedgerFile(join(this.ledgerRoot, name));
+        if (ledger) out.push(ledger);
       }
     } catch {}
     out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
@@ -450,28 +497,23 @@ export class ShadowStore {
   }
 
   readStats(): GlobalStats {
-    const p = this.statsPath();
-    if (existsSync(p)) {
-      try {
-        const stats = JSON.parse(readFileSync(p, "utf8")) as GlobalStats;
-        stats.totalRewriteTokens ??= 0;
-        stats.totalCompactMs ??= 0;
-        return stats;
-      } catch {}
-    }
+    const stats = readJsonRecord(this.statsPath());
+    const agents = isRecord(stats?.byAgent) ? Object.entries(stats.byAgent) : [];
     return {
-      totalRequests: 0,
-      modifiedRequests: 0,
-      totalNewCuts: 0,
-      totalReplayedCuts: 0,
-      totalSavedTokens: 0,
-      totalRewriteTokens: 0,
-      totalCompactMs: 0,
-      totalInputTokens: 0,
-      totalCacheReadTokens: 0,
-      totalCacheWriteTokens: 0,
-      byAgent: {},
-      updatedAt: new Date().toISOString(),
+      totalRequests: statNumber(stats?.totalRequests),
+      modifiedRequests: statNumber(stats?.modifiedRequests),
+      totalNewCuts: statNumber(stats?.totalNewCuts),
+      totalReplayedCuts: statNumber(stats?.totalReplayedCuts),
+      totalSavedTokens: statNumber(stats?.totalSavedTokens),
+      totalRewriteTokens: statNumber(stats?.totalRewriteTokens),
+      totalCompactMs: statNumber(stats?.totalCompactMs),
+      totalInputTokens: statNumber(stats?.totalInputTokens),
+      totalCacheReadTokens: statNumber(stats?.totalCacheReadTokens),
+      totalCacheWriteTokens: statNumber(stats?.totalCacheWriteTokens),
+      byAgent: Object.fromEntries(agents.flatMap(([agent, bucket]) =>
+        isRecord(bucket) ? [[agent, normalizeAgentStats(bucket)]] : [],
+      )),
+      updatedAt: typeof stats?.updatedAt === "string" ? stats.updatedAt : new Date().toISOString(),
     };
   }
 
@@ -494,13 +536,7 @@ export class ShadowStore {
     stats.totalRewriteTokens += evt.rewriteTokens ?? 0;
     stats.totalCompactMs += evt.compactMs ?? 0;
 
-    const bucket = (stats.byAgent[agentKey] ??= {
-      requests: 0,
-      cuts: 0,
-      savedTokens: 0,
-      inputTokens: 0,
-      cacheReadTokens: 0,
-    });
+    const bucket = getAgentStats(stats, agentKey);
     bucket.requests += 1;
     bucket.cuts += evt.newCuts;
     bucket.savedTokens += evt.savedTokens;
@@ -520,13 +556,7 @@ export class ShadowStore {
     stats.totalCacheReadTokens += cacheRead;
     stats.totalCacheWriteTokens += cacheWrite;
 
-    const bucket = (stats.byAgent[agentKey] ??= {
-      requests: 0,
-      cuts: 0,
-      savedTokens: 0,
-      inputTokens: 0,
-      cacheReadTokens: 0,
-    });
+    const bucket = getAgentStats(stats, agentKey);
     bucket.inputTokens += input;
     bucket.cacheReadTokens += cacheRead;
     stats.updatedAt = new Date().toISOString();

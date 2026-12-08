@@ -14,8 +14,8 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { brotliDecompressSync, gunzipSync, inflateSync, zstdDecompressSync } from "node:zlib";
 import type { PartialConfigInput } from "../core/config.js";
 import { LiveCompactEngine } from "../core/engine.js";
-import type { ProtocolKind } from "../core/types.js";
-import { detectProtocolFromPath } from "../protocols/index.js";
+import type { CompactOutcome, ProtocolKind, UsageObservation } from "../core/types.js";
+import { detectProtocolFromPath, getProtocolAdapter } from "../protocols/index.js";
 
 export interface ProxyServerOptions {
   host?: string;
@@ -136,26 +136,77 @@ function resolveUpstreamUrl(
   return `${base}${path}`;
 }
 
-function sniffSseUsageLine(
-  line: string,
-  protocol: ProtocolKind,
-  engine: LiveCompactEngine,
-  meta: { sessionKey: string; agent: string; model?: string },
-): void {
-  if (!line.startsWith("data:")) return;
-  const raw = line.slice(5).trim();
-  if (!raw || raw === "[DONE]") return;
-  if (
-    !raw.includes("usage") &&
-    !raw.includes("usageMetadata") &&
-    !raw.includes("input_tokens")
-  ) {
-    return;
-  }
+function parseSseUsageData(line: string): unknown {
+  if (!line.startsWith("data:")) return undefined;
+  const raw = line.slice(5);
+  if (!raw.includes("usage")) return undefined;
   try {
-    const parsed = JSON.parse(raw);
-    engine.observeResponse(protocol, parsed, meta);
-  } catch {}
+    return JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+}
+
+function maxTokenCount(current: number, next: number): number {
+  return Number.isFinite(next) ? Math.max(current, next) : current;
+}
+
+function createSseUsageAccumulator(protocol: ProtocolKind) {
+  const adapter = getProtocolAdapter(protocol);
+  const inputIncludesCache = protocol === "anthropic";
+  const decoder = new TextDecoder();
+  let lineBuf = "";
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let cacheReadTokens = 0;
+  let cacheWriteTokens = 0;
+
+  const readLine = (line: string) => {
+    const usage = adapter.extractUsage(parseSseUsageData(line));
+    if (!usage) return;
+    const cacheRead = usage.cacheReadTokens ?? 0;
+    const cacheWrite = usage.cacheWriteTokens ?? 0;
+    // Anthropic normalizes input as uncached input plus both cache counters.
+    // Merge those components independently because events can omit any of them.
+    const input = (usage.inputTokens ?? 0) -
+      (inputIncludesCache ? cacheRead + cacheWrite : 0);
+    inputTokens = maxTokenCount(inputTokens, input);
+    outputTokens = maxTokenCount(outputTokens, usage.outputTokens ?? 0);
+    cacheReadTokens = maxTokenCount(cacheReadTokens, cacheRead);
+    cacheWriteTokens = maxTokenCount(cacheWriteTokens, cacheWrite);
+  };
+
+  return {
+    push(chunk: Uint8Array) {
+      const lines = (lineBuf + decoder.decode(chunk, { stream: true })).split("\n");
+      lineBuf = lines.pop() ?? "";
+      for (const line of lines) readLine(line);
+    },
+    finish(meta: Pick<UsageObservation, "sessionKey" | "agent" | "model">): UsageObservation | undefined {
+      readLine(lineBuf + decoder.decode());
+      if (!(inputTokens || outputTokens || cacheReadTokens || cacheWriteTokens)) return undefined;
+      return {
+        ...meta,
+        protocol,
+        inputTokens: inputTokens + (inputIncludesCache ? cacheReadTokens + cacheWriteTokens : 0),
+        outputTokens,
+        cacheReadTokens,
+        cacheWriteTokens,
+      };
+    },
+  };
+}
+
+function compactHeaders(outcome?: CompactOutcome): Record<string, string> {
+  const { newCuts = 0, replayedCuts = 0, savedTokens = 0, modified, skippedReason } = outcome ?? {};
+  const status = newCuts > 0 ? "compacted"
+    : modified ? "replayed"
+    : skippedReason ? `skipped:${skippedReason}` : "passthrough";
+  return {
+    "x-live-compact-status": status,
+    "x-live-compact-saved": String(Math.trunc(savedTokens)),
+    "x-live-compact-cuts": `${newCuts}/${replayedCuts}`,
+  };
 }
 
 export function createLiveCompactProxy(options: ProxyServerOptions = {}): {
@@ -196,9 +247,8 @@ export function createLiveCompactProxy(options: ProxyServerOptions = {}): {
     const targetUrl = resolveUpstreamUrl(reqUrl, protocol, options);
 
     let bodyBuf: Buffer | undefined;
-    let modified = false;
-    let sessionKey = "";
-    let agent = inferAgentFromRequest(req, protocol);
+    let outcome: CompactOutcome | undefined;
+    const agent = inferAgentFromRequest(req, protocol);
     let model: string | undefined;
 
     try {
@@ -213,18 +263,17 @@ export function createLiveCompactProxy(options: ProxyServerOptions = {}): {
             const decoded = decodeBody(bodyBuf, req.headers["content-encoding"]);
             const parsed = JSON.parse(decoded.toString("utf8")) as Record<string, unknown>;
             if (typeof parsed.model === "string") model = parsed.model;
-            const outcome = engine.processRequest(parsed, {
+            const result = engine.processRequest(parsed, {
               protocol,
               sessionHint: inferSessionHint(req, parsed),
               agent,
               model,
               upstreamUrl: targetUrl,
             });
-            sessionKey = outcome.sessionKey;
-            if (outcome.modified) {
-              bodyBuf = Buffer.from(JSON.stringify(outcome.body), "utf8");
-              modified = true;
+            if (result.modified) {
+              bodyBuf = Buffer.from(JSON.stringify(result.body), "utf8");
             }
+            outcome = result;
           } catch {
             // Inspection failed: forward the original body and content encoding.
           }
@@ -236,7 +285,7 @@ export function createLiveCompactProxy(options: ProxyServerOptions = {}): {
         const lk = k.toLowerCase();
         if (!v || HOP_BY_HOP_HEADERS.has(lk)) continue;
         if (lk === "accept-encoding") continue;
-        if (modified && lk === "content-encoding") continue;
+        if (outcome?.modified && lk === "content-encoding") continue;
         if (Array.isArray(v)) {
           for (const item of v) forwardHeaders.append(k, item);
         } else {
@@ -258,6 +307,7 @@ export function createLiveCompactProxy(options: ProxyServerOptions = {}): {
         respHeaders[key] = value;
       });
 
+      if (protocol) Object.assign(respHeaders, compactHeaders(outcome));
       res.writeHead(upstreamResp.status, respHeaders);
 
       if (!upstreamResp.body) {
@@ -268,27 +318,19 @@ export function createLiveCompactProxy(options: ProxyServerOptions = {}): {
       const respContentType = (upstreamResp.headers.get("content-type") || "").toLowerCase();
       const isStream = respContentType.includes("text/event-stream");
 
+      const sessionKey = outcome?.sessionKey || "unknown";
       if (isStream) {
         const reader = upstreamResp.body.getReader();
-        const decoder = new TextDecoder();
-        let lineBuf = "";
+        const usage = protocol ? createSseUsageAccumulator(protocol) : undefined;
 
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
           res.write(Buffer.from(value));
-          if (protocol) {
-            lineBuf += decoder.decode(value, { stream: true });
-            const lines = lineBuf.split("\n");
-            lineBuf = lines.pop() ?? "";
-            for (const line of lines) {
-              sniffSseUsageLine(line.trim(), protocol, engine, { sessionKey, agent, model });
-            }
-          }
+          usage?.push(value);
         }
-        if (protocol && lineBuf.trim()) {
-          sniffSseUsageLine(lineBuf.trim(), protocol, engine, { sessionKey, agent, model });
-        }
+        const observation = usage?.finish({ sessionKey, agent, model });
+        if (observation) engine.store.recordUsage(observation);
         res.end();
       } else {
         const ab = await upstreamResp.arrayBuffer();
@@ -304,7 +346,10 @@ export function createLiveCompactProxy(options: ProxyServerOptions = {}): {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (!res.headersSent) {
-        res.writeHead(502, { "content-type": "application/json" });
+        res.writeHead(502, {
+          "content-type": "application/json",
+          ...(protocol && compactHeaders(outcome)),
+        });
         res.end(JSON.stringify({ error: { message: `live-compact-proxy upstream error: ${message}` } }));
       } else {
         res.end();

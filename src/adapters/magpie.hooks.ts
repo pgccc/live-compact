@@ -27,7 +27,7 @@ export interface MagpieHookContext {
   session?: string;
   cwd?: string;
   query?: string;
-  options?: Record<string, unknown>;
+  options?: PartialConfigInput & Record<string, unknown>;
   signal?: AbortSignal;
   report?: (code: string, bytes?: number) => void;
 }
@@ -37,12 +37,13 @@ const VALID_PROTOCOLS = new Set<ProtocolKind>(["anthropic", "responses", "chat",
 let cachedOptionsKey = "";
 let cachedEngine: LiveCompactEngine | null = null;
 
-function getEngine(options?: Record<string, unknown>): LiveCompactEngine {
+function getEngine(options?: PartialConfigInput): LiveCompactEngine {
   const key = options ? JSON.stringify(options) : "";
   if (cachedEngine && key === cachedOptionsKey) return cachedEngine;
+  const engine = new LiveCompactEngine(options);
   cachedOptionsKey = key;
-  cachedEngine = new LiveCompactEngine((options ?? {}) as PartialConfigInput);
-  return cachedEngine;
+  cachedEngine = engine;
+  return engine;
 }
 
 function resolveProtocol(ctx: MagpieHookContext): ProtocolKind | null {

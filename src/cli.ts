@@ -59,6 +59,7 @@ Proxy options:
   --anthropic-upstream <url>          Upstream for /v1/messages
   --openai-upstream <url>             Upstream for /v1/responses, /backend-api/codex/responses, /v1/chat/completions
   --gemini-upstream <url>             Upstream for Gemini :generateContent / :streamGenerateContent
+  --agents <csv>                      Compact only these agents (empty: all agents)
   --min-tokens <num>                  Minimum context tokens to start cutting (default: 20000)
   --keep-rounds <num>                 Recent completed tool rounds kept verbatim (default: 3)
   --engine <auto|cloud|local>         Cut policy mode (default: auto)
@@ -90,6 +91,7 @@ async function cmdStart(flags: Record<string, string | boolean>): Promise<void> 
     openaiUpstream,
     geminiUpstream,
     compactOptions: {
+      agents: typeof flags.agents === "string" ? flags.agents : undefined,
       minTokens: typeof flags["min-tokens"] === "string" ? Number(flags["min-tokens"]) : undefined,
       keepRounds: typeof flags["keep-rounds"] === "string" ? Number(flags["keep-rounds"]) : undefined,
       engine: typeof flags.engine === "string" ? flags.engine : undefined,
@@ -222,6 +224,10 @@ async function main(): Promise<void> {
   switch (sub) {
     case "start":
     case "proxy":
+      if (flags.help) {
+        printHelp();
+        break;
+      }
       await cmdStart(flags);
       break;
     case "mcp":

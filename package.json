@@ -22,6 +22,7 @@
     "hooks": "./src/adapters/magpie.hooks.ts",
     "options": {
       "enabled": true,
+      "agents": [],
       "minTokens": 20000,
       "keepRounds": 3,
       "chunkMin": 1000,
