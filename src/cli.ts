@@ -133,6 +133,8 @@ function cmdStats(flags: Record<string, string | boolean>): void {
       `  Requests       : ${stats.totalRequests} (${stats.modifiedRequests} compacted)\n` +
       `  New cuts       : ${stats.totalNewCuts} | Replayed cuts: ${stats.totalReplayedCuts}\n` +
       `  Saved tokens   : ${stats.totalSavedTokens.toLocaleString()}\n` +
+      `  Rewrite tokens : ${stats.totalRewriteTokens.toLocaleString()}\n` +
+      `  Compact time   : ${stats.totalCompactMs.toFixed(2)} ms\n` +
       `  Upstream input : ${stats.totalInputTokens.toLocaleString()} | Cache read: ${stats.totalCacheReadTokens.toLocaleString()} (${hitRate})\n` +
       `  Active ledgers : ${ledgers.length}\n`,
   );

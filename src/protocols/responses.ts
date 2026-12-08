@@ -95,20 +95,16 @@ function stringifyOutput(output: unknown): string {
 
 function markResponsesBalance(items: CanonicalItem[], rawItems: ResponsesItem[]): void {
   const openCalls = new Set<string>();
+  let gluedToPrevReasoning = false;
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i]!;
-    const raw = rawItems[i]!;
-    const prevRaw = i > 0 ? rawItems[i - 1] : undefined;
-
-    // A reasoning item must stay glued to the call/message immediately after it.
-    const gluedToPrevReasoning = prevRaw?.type === "reasoning";
     item.balancedBefore = openCalls.size === 0 && !gluedToPrevReasoning;
 
     for (const tc of item.toolCalls) openCalls.add(tc.id);
     for (const rid of item.toolResultIds) openCalls.delete(rid);
 
-    const isReasoningWithFollower = raw.type === "reasoning" && i + 1 < rawItems.length;
-    item.balancedAfter = openCalls.size === 0 && !isReasoningWithFollower;
+    gluedToPrevReasoning = rawItems[i]?.type === "reasoning" && items[i + 1]?.role === "assistant";
+    item.balancedAfter = openCalls.size === 0 && !gluedToPrevReasoning;
   }
 }
 

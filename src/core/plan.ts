@@ -85,38 +85,51 @@ export function isCheckpointText(text: string): boolean {
 }
 
 /**
- * Identify completed tool rounds: an assistant turn with toolCalls followed by
- * all corresponding tool results (contiguous balanced spans).
+ * Identify completed tool rounds: a burst of assistant items emitting calls,
+ * followed by results for every call in the burst.
  */
 export function finishedToolRounds(items: CanonicalItem[]): ToolRound[] {
   const rounds: ToolRound[] = [];
   let i = 0;
   while (i < items.length) {
     const item = items[i]!;
-    if (item.role === "assistant" && item.toolCalls.length > 0) {
-      const pending = new Set(item.toolCalls.map((c) => c.id));
-      const names = item.toolCalls.map((c) => c.name);
-      let j = i + 1;
-      let tokens = item.tokens;
+    if (item.role === "assistant" && item.toolCalls.length > 0 && !item.isCheckpoint) {
+      let start = i;
+      // Include any assistant prefix that the protocol glued to the first call.
+      while (start > 0 && !items[start]!.balancedBefore) {
+        const prev = items[start - 1]!;
+        if (prev.role !== "assistant" || prev.isCheckpoint || prev.toolCalls.length > 0) break;
+        start -= 1;
+      }
+
+      const pending = new Set<string>();
+      const names: string[] = [];
+      let j = i;
+      while (j < items.length) {
+        const next = items[j]!;
+        if (next.role !== "assistant" || next.isCheckpoint) break;
+        for (const call of next.toolCalls) {
+          pending.add(call.id);
+          names.push(call.name);
+        }
+        j += 1;
+      }
+
       while (j < items.length && pending.size > 0) {
         const next = items[j]!;
         if (next.role === "tool") {
           for (const id of next.toolResultIds) pending.delete(id);
-          tokens += next.tokens;
-          j += 1;
-        } else if (next.role === "assistant" && next.toolCalls.length === 0 && !next.isCheckpoint) {
-          // Some protocols emit intermediate assistant status/reasoning between tool results
-          tokens += next.tokens;
-          j += 1;
-        } else {
+        } else if (next.role !== "assistant" || next.toolCalls.length > 0 || next.isCheckpoint) {
+          // Assistant status/reasoning can appear between results.
           break;
         }
+        j += 1;
       }
-      if (pending.size === 0 && j > i + 1) {
-        rounds.push({ start: i, end: j - 1, toolNames: names, tokens });
-        i = j;
-        continue;
+      if (pending.size === 0) {
+        rounds.push({ start, end: j - 1, toolNames: names, tokens: spanTokens(items, start, j - 1) });
       }
+      i = j;
+      continue;
     }
     i += 1;
   }

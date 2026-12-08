@@ -453,7 +453,10 @@ export class ShadowStore {
     const p = this.statsPath();
     if (existsSync(p)) {
       try {
-        return JSON.parse(readFileSync(p, "utf8")) as GlobalStats;
+        const stats = JSON.parse(readFileSync(p, "utf8")) as GlobalStats;
+        stats.totalRewriteTokens ??= 0;
+        stats.totalCompactMs ??= 0;
+        return stats;
       } catch {}
     }
     return {
@@ -462,6 +465,8 @@ export class ShadowStore {
       totalNewCuts: 0,
       totalReplayedCuts: 0,
       totalSavedTokens: 0,
+      totalRewriteTokens: 0,
+      totalCompactMs: 0,
       totalInputTokens: 0,
       totalCacheReadTokens: 0,
       totalCacheWriteTokens: 0,
@@ -476,6 +481,8 @@ export class ShadowStore {
     newCuts: number;
     replayedCuts: number;
     savedTokens: number;
+    rewriteTokens?: number;
+    compactMs?: number;
   }): void {
     const stats = this.readStats();
     const agentKey = evt.agent || "unknown";
@@ -484,6 +491,8 @@ export class ShadowStore {
     stats.totalNewCuts += evt.newCuts;
     stats.totalReplayedCuts += evt.replayedCuts;
     stats.totalSavedTokens += evt.savedTokens;
+    stats.totalRewriteTokens += evt.rewriteTokens ?? 0;
+    stats.totalCompactMs += evt.compactMs ?? 0;
 
     const bucket = (stats.byAgent[agentKey] ??= {
       requests: 0,

@@ -114,6 +114,8 @@ export interface SessionLedger {
 
 export interface LiveCompactConfig {
   enabled: boolean;
+  /** Case-insensitive agent allowlist. An empty list allows all agents. */
+  agents?: string[];
   /** Minimum total estimated tokens before live-compact considers cutting. */
   minTokens: number;
   /** Minimum non-user tokens in a single cut span. */
@@ -156,6 +158,10 @@ export interface CompactOutcome {
   replayedCuts: number;
   newCuts: number;
   savedTokens: number;
+  /** Estimated tokens strictly after the last replacement, or zero for passthrough. */
+  rewriteTokens: number;
+  /** Elapsed request processing time in milliseconds, sampled before recording stats. */
+  compactMs: number;
   totalTokensBefore: number;
   totalTokensAfter: number;
   skippedReason?: string;
@@ -178,6 +184,8 @@ export interface GlobalStats {
   totalNewCuts: number;
   totalReplayedCuts: number;
   totalSavedTokens: number;
+  totalRewriteTokens: number;
+  totalCompactMs: number;
   totalInputTokens: number;
   totalCacheReadTokens: number;
   totalCacheWriteTokens: number;

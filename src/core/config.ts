@@ -48,8 +48,18 @@ function parseEngine(value: unknown): "auto" | EngineMode | undefined {
   return undefined;
 }
 
+function parseAgents(value: unknown): string[] | undefined {
+  const agents = typeof value === "string" ? value.split(",") : value;
+  if (!Array.isArray(agents)) return undefined;
+  return agents
+    .filter((agent): agent is string => typeof agent === "string")
+    .map((agent) => agent.trim().toLowerCase())
+    .filter(Boolean);
+}
+
 export interface PartialConfigInput {
   enabled?: unknown;
+  agents?: unknown;
   minTokens?: unknown;
   chunkMin?: unknown;
   chunkMax?: unknown;
@@ -116,6 +126,7 @@ export function resolveConfig(
 
   return {
     enabled: explicitEnabled ?? envEnabled ?? DEFAULT_CONFIG.enabled,
+    agents: parseAgents(explicit.agents) ?? parseAgents(env.LIVE_COMPACT_AGENTS),
     minTokens:
       parsePositiveInt(explicit.minTokens) ??
       parsePositiveInt(env.LIVE_COMPACT_MIN_TOKENS ?? env.SPINE_MIN_TOKENS) ??

@@ -70,6 +70,26 @@ export class LiveCompactEngine {
    * Never mutates `model`, `stream`, `tools`, or `tool_choice` (Magpie-compliant).
    */
   processRequest(body: Record<string, unknown>, meta: RequestMeta): CompactOutcome {
+    const startedAt = performance.now();
+    const finish = (
+      result: Omit<CompactOutcome, "compactMs">,
+      newSavedTokens = 0,
+    ): CompactOutcome => {
+      const compactMs = performance.now() - startedAt;
+      if (this.config.enabled) {
+        this.store.recordRequestStats({
+          agent: meta.agent,
+          modified: result.modified,
+          newCuts: result.newCuts,
+          replayedCuts: result.replayedCuts,
+          savedTokens: newSavedTokens,
+          rewriteTokens: result.rewriteTokens,
+          compactMs,
+        });
+      }
+      return { ...result, compactMs };
+    };
+
     const adapter = getProtocolAdapter(meta.protocol);
     const view = adapter.parse(body);
 
@@ -80,60 +100,27 @@ export class LiveCompactEngine {
     const rawItemsTokens = view.items.reduce((acc, it) => acc + it.tokens, 0);
     const totalBefore = view.overheadTokens + rawItemsTokens;
 
-    if (!this.config.enabled) {
-      return {
+    const agents = this.config.agents;
+    const agentFiltered = agents && agents.length > 0 &&
+      !agents.includes(meta.agent?.trim().toLowerCase() ?? "");
+    const skippedReason = !this.config.enabled
+      ? "disabled"
+      : agentFiltered
+        ? "agent-filtered"
+        : view.bypassReason ?? (view.items.length < 2 ? "too-short" : undefined);
+    if (skippedReason) {
+      return finish({
         modified: false,
         body,
         sessionKey,
         replayedCuts: 0,
         newCuts: 0,
         savedTokens: 0,
+        rewriteTokens: 0,
         totalTokensBefore: totalBefore,
         totalTokensAfter: totalBefore,
-        skippedReason: "disabled",
-      };
-    }
-
-    if (view.bypassReason) {
-      this.store.recordRequestStats({
-        agent: meta.agent,
-        modified: false,
-        newCuts: 0,
-        replayedCuts: 0,
-        savedTokens: 0,
+        skippedReason,
       });
-      return {
-        modified: false,
-        body,
-        sessionKey,
-        replayedCuts: 0,
-        newCuts: 0,
-        savedTokens: 0,
-        totalTokensBefore: totalBefore,
-        totalTokensAfter: totalBefore,
-        skippedReason: view.bypassReason,
-      };
-    }
-
-    if (view.items.length < 2) {
-      this.store.recordRequestStats({
-        agent: meta.agent,
-        modified: false,
-        newCuts: 0,
-        replayedCuts: 0,
-        savedTokens: 0,
-      });
-      return {
-        modified: false,
-        body,
-        sessionKey,
-        replayedCuts: 0,
-        newCuts: 0,
-        savedTokens: 0,
-        totalTokensBefore: totalBefore,
-        totalTokensAfter: totalBefore,
-        skippedReason: "too-short",
-      };
     }
 
     const ledger = this.store.readLedger(sessionKey, meta.protocol);
@@ -222,6 +209,7 @@ export class LiveCompactEngine {
 
     // ── Phase B: Plan & Commit New Cuts (strictly right of latest checkpoint) ──
     const engineMode = resolveEngineMode(this.config.engine, meta.upstreamUrl);
+    let firstNewCutIndex: number | undefined;
     let newCuts = 0;
     let newSavedTokens = 0;
 
@@ -345,6 +333,7 @@ export class LiveCompactEngine {
 
       ledger.cuts.push(record);
       ledgerDirty = true;
+      firstNewCutIndex ??= candidate.start;
       newCuts += 1;
       newSavedTokens += savedTokens;
 
@@ -384,31 +373,31 @@ export class LiveCompactEngine {
     const modified = replacements.length > 0;
     const outputBody = modified ? adapter.applyCuts(body, view, replacements) : body;
 
-    this.store.recordRequestStats({
-      agent: meta.agent,
-      modified,
-      newCuts,
-      replayedCuts,
-      savedTokens: newSavedTokens,
-    });
-
-    return {
-      modified,
-      body: outputBody,
-      sessionKey,
-      replayedCuts,
-      newCuts,
-      savedTokens: totalSavedThisRequest,
-      totalTokensBefore: totalBefore,
-      totalTokensAfter: totalAfter,
-      skippedReason: modified
-        ? undefined
-        : totalBefore < this.config.minTokens
-          ? "below-min-tokens"
-          : totalBefore >= this.config.stopTokens
-            ? "above-stop-line"
-            : "no-eligible-span",
-    };
+    // Later cuts are strictly to the right, so the first new checkpoint keeps its index.
+    const rewriteTokens = firstNewCutIndex === undefined
+      ? 0
+      : slices.slice(firstNewCutIndex + 1).reduce((sum, slice) => sum + slice.item.tokens, 0);
+    return finish(
+      {
+        modified,
+        body: outputBody,
+        sessionKey,
+        replayedCuts,
+        newCuts,
+        savedTokens: totalSavedThisRequest,
+        rewriteTokens,
+        totalTokensBefore: totalBefore,
+        totalTokensAfter: totalAfter,
+        skippedReason: modified
+          ? undefined
+          : totalBefore < this.config.minTokens
+            ? "below-min-tokens"
+            : totalBefore >= this.config.stopTokens
+              ? "above-stop-line"
+              : "no-eligible-span",
+      },
+      newSavedTokens,
+    );
   }
 
   /**

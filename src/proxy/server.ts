@@ -11,6 +11,7 @@
  */
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { brotliDecompressSync, gunzipSync, inflateSync, zstdDecompressSync } from "node:zlib";
 import type { PartialConfigInput } from "../core/config.js";
 import { LiveCompactEngine } from "../core/engine.js";
 import type { ProtocolKind } from "../core/types.js";
@@ -41,13 +42,15 @@ const HOP_BY_HOP_HEADERS = new Set([
   "content-length",
 ]);
 
-function readBodyBuffer(req: IncomingMessage, maxBytes = 64 * 1024 * 1024): Promise<Buffer> {
+const MAX_BODY_BYTES = 64 * 1024 * 1024;
+
+function readBodyBuffer(req: IncomingMessage): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
     req.on("data", (chunk: Buffer) => {
       total += chunk.byteLength;
-      if (total > maxBytes) {
+      if (total > MAX_BODY_BYTES) {
         reject(new Error("Request body exceeds 64 MiB limit"));
         req.destroy();
         return;
@@ -57,6 +60,26 @@ function readBodyBuffer(req: IncomingMessage, maxBytes = 64 * 1024 * 1024): Prom
     req.on("end", () => resolve(Buffer.concat(chunks)));
     req.on("error", reject);
   });
+}
+
+function decodeBody(body: Buffer, contentEncoding: string | undefined): Buffer {
+  const options = { maxOutputLength: MAX_BODY_BYTES };
+  switch (contentEncoding?.trim().toLowerCase()) {
+    case undefined:
+    case "":
+    case "identity":
+      return body;
+    case "gzip":
+      return gunzipSync(body, options);
+    case "zstd":
+      return zstdDecompressSync(body, options);
+    case "br":
+      return brotliDecompressSync(body, options);
+    case "deflate":
+      return inflateSync(body, options);
+    default:
+      throw new Error("Unsupported request content encoding");
+  }
 }
 
 function inferAgentFromRequest(req: IncomingMessage, protocol: ProtocolKind | null): string {
@@ -173,6 +196,7 @@ export function createLiveCompactProxy(options: ProxyServerOptions = {}): {
     const targetUrl = resolveUpstreamUrl(reqUrl, protocol, options);
 
     let bodyBuf: Buffer | undefined;
+    let modified = false;
     let sessionKey = "";
     let agent = inferAgentFromRequest(req, protocol);
     let model: string | undefined;
@@ -186,7 +210,8 @@ export function createLiveCompactProxy(options: ProxyServerOptions = {}): {
         const contentType = String(req.headers["content-type"] || "").toLowerCase();
         if (contentType.includes("application/json") || contentType === "") {
           try {
-            const parsed = JSON.parse(bodyBuf.toString("utf8")) as Record<string, unknown>;
+            const decoded = decodeBody(bodyBuf, req.headers["content-encoding"]);
+            const parsed = JSON.parse(decoded.toString("utf8")) as Record<string, unknown>;
             if (typeof parsed.model === "string") model = parsed.model;
             const outcome = engine.processRequest(parsed, {
               protocol,
@@ -198,18 +223,20 @@ export function createLiveCompactProxy(options: ProxyServerOptions = {}): {
             sessionKey = outcome.sessionKey;
             if (outcome.modified) {
               bodyBuf = Buffer.from(JSON.stringify(outcome.body), "utf8");
+              modified = true;
             }
           } catch {
-            // Invalid JSON or parse error -> forward untouched (fail-open)
+            // Inspection failed: forward the original body and content encoding.
           }
         }
       }
 
       const forwardHeaders = new Headers();
       for (const [k, v] of Object.entries(req.headers)) {
-        if (!v || HOP_BY_HOP_HEADERS.has(k.toLowerCase())) continue;
-        // Ask upstream not to compress SSE if we want clean usage sniffing; standard JSON is auto-decoded by fetch
-        if (k.toLowerCase() === "accept-encoding") continue;
+        const lk = k.toLowerCase();
+        if (!v || HOP_BY_HOP_HEADERS.has(lk)) continue;
+        if (lk === "accept-encoding") continue;
+        if (modified && lk === "content-encoding") continue;
         if (Array.isArray(v)) {
           for (const item of v) forwardHeaders.append(k, item);
         } else {
@@ -283,6 +310,14 @@ export function createLiveCompactProxy(options: ProxyServerOptions = {}): {
         res.end();
       }
     }
+  });
+
+  server.on("upgrade", (_req, socket) => {
+    socket.on("error", () => socket.destroy());
+    socket.end(
+      "HTTP/1.1 426 Upgrade Required\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+      () => socket.destroy(),
+    );
   });
 
   return {
