@@ -2,6 +2,9 @@ import { createHash } from "node:crypto";
 import type { EngineMode } from "./types.js";
 
 const CJK_RE = /[\u2E80-\u9FFF\uF900-\uFAFF\uFE30-\uFE4F]/g;
+const NAMESPACED_MODEL_RE = /^[\w.-]+\/[^\s:/]+(?::free)?$/i;
+const CLOUD_MODEL_RE = /(?:^|\/)(?:gpt-|o[134]|claude-|gemini-|deepseek|glm-|qwen|kimi|minimax|grok|mistral)/i;
+const OLLAMA_TAG_RE = /^[^:\s]+:[\w.-]+$/;
 
 /**
  * Fast, deterministic, zero-dependency token estimator.
@@ -84,15 +87,18 @@ export function isLocalHost(host: string): boolean {
 
 /**
  * Resolve cloud vs local cut policy.
- * Cloud mode preserves prefix cache aggressively and only cuts when draining / above threshold.
- * Local mode cuts more eagerly after the latest user boundary.
+ * A local gateway can serve cloud models, so auto mode considers the model and host.
  */
 export function resolveEngineMode(
   configured: "auto" | EngineMode,
   upstreamUrl?: string,
+  model?: string,
 ): EngineMode {
   if (configured === "cloud" || configured === "local") return configured;
-  const host = hostOf(upstreamUrl);
-  if (!host) return "cloud";
-  return isLocalHost(host) ? "local" : "cloud";
+  const local = isLocalHost(hostOf(upstreamUrl));
+  const modelId = model?.trim() ?? "";
+  if (NAMESPACED_MODEL_RE.test(modelId)) return "cloud";
+  if (local && OLLAMA_TAG_RE.test(modelId)) return "local";
+  if (CLOUD_MODEL_RE.test(modelId)) return "cloud";
+  return local ? "local" : "cloud";
 }

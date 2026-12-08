@@ -5,16 +5,19 @@
  *                      [--anthropic-upstream URL] [--openai-upstream URL] [--gemini-upstream URL]
  *   live-compact mcp
  *   live-compact stats [--json]
+ *   live-compact doctor [--json]
  *   live-compact recall <ref_id> [--pattern REGEX] [--start N] [--limit N]
  *   live-compact setup
  */
 
-import { dirname, resolve } from "node:path";
+import { existsSync, lstatSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import * as zlib from "node:zlib";
 import { resolveConfig } from "./core/config.js";
 import { ShadowStore } from "./core/shadow.js";
 import { startMcpStdioServer } from "./mcp/server.js";
-import { createLiveCompactProxy } from "./proxy/server.js";
 
 function parseFlags(args: string[]): { positional: string[]; flags: Record<string, string | boolean> } {
   const positional: string[] = [];
@@ -47,8 +50,9 @@ function printHelp(): void {
 
 Usage:
   live-compact start [options]        Start standalone HTTP/SSE reverse proxy
-  live-compact mcp                    Run MCP stdio server (live_compact_recall & live_compact_status)
+  live-compact mcp                   Run MCP stdio server for recall, status & backup listing
   live-compact stats [--json]         Show compaction & prompt-cache statistics
+  live-compact doctor [--json]        Check runtime, shadow storage, Magpie & client config paths
   live-compact recall <ref_id>        Inspect backed-up original text from terminal
   live-compact setup                  Print copy-paste integration commands for Magpie & standalone clients
 
@@ -67,6 +71,7 @@ Proxy options:
 }
 
 async function cmdStart(flags: Record<string, string | boolean>): Promise<void> {
+  const { createLiveCompactProxy } = await import("./proxy/server.js");
   const host = typeof flags.host === "string" ? flags.host : process.env.LIVE_COMPACT_HOST || "127.0.0.1";
   const port = Number(typeof flags.port === "string" ? flags.port : process.env.LIVE_COMPACT_PORT || "3426");
   const upstream = typeof flags.upstream === "string" ? flags.upstream : process.env.LIVE_COMPACT_UPSTREAM;
@@ -112,6 +117,67 @@ async function cmdStart(flags: Record<string, string | boolean>): Promise<void> 
   };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
+}
+
+async function cmdDoctor(flags: Record<string, string | boolean>): Promise<void> {
+  const { shadowDir } = resolveConfig();
+  let shadowStat;
+  try {
+    shadowStat = lstatSync(shadowDir, { throwIfNoEntry: false });
+  } catch {
+    // The directory may be inaccessible to the current user.
+  }
+  const mode = shadowStat && process.platform !== "win32" ? shadowStat.mode & 0o7777 : null;
+  const shadow = {
+    path: shadowDir,
+    exists: shadowStat !== undefined,
+    isDirectory: shadowStat?.isDirectory() ?? false,
+    mode: mode === null ? null : mode.toString(8).padStart(4, "0"),
+    privateMode: mode === null ? null : shadowStat?.isDirectory() === true && mode === 0o700,
+  };
+  const paths = {
+    codex: [".codex", "config.toml"],
+    claude: [".claude", "settings.json"],
+    antigravity: [".gemini", "antigravity"],
+  };
+  const home = homedir();
+  const clients = Object.fromEntries(Object.entries(paths).map(([client, parts]) => {
+    const path = join(home, ...parts);
+    return [client, { path, exists: existsSync(path) }];
+  }));
+
+  const url = "http://127.0.0.1:3425/v1/models";
+  let httpStatus: number | null = null;
+  try {
+    const response = await fetch(url, { signal: AbortSignal.timeout(500), redirect: "manual" });
+    httpStatus = response.status;
+    await response.body?.cancel();
+  } catch {
+    // Magpie is optional. Any HTTP response confirms reachability.
+  }
+  const magpie = { url, reachable: httpStatus !== null, httpStatus };
+  const node = { version: process.version, zstdDecompressSync: typeof zlib.zstdDecompressSync === "function" };
+
+  if (flags.json) {
+    process.stdout.write(`${JSON.stringify({ node, shadow, magpie, clients }, null, 2)}\n`);
+    return;
+  }
+
+  const shadowStatus = !shadow.exists
+    ? "missing or inaccessible"
+    : !shadow.isDirectory
+      ? "not a directory"
+      : shadow.mode === null
+        ? "present"
+        : shadow.privateMode ? "0700" : `${shadow.mode}, expected 0700`;
+  process.stdout.write(
+    `Node ${node.version} (zstdDecompressSync: ${node.zstdDecompressSync ? "available" : "unavailable"})\n` +
+      `Shadow directory: ${shadow.path} (${shadowStatus})\n` +
+      `Magpie: ${magpie.url} (${magpie.reachable ? `HTTP ${magpie.httpStatus}` : "unreachable"})\n` +
+      Object.entries(clients).map(([client, { path, exists }]) =>
+        `${client}: ${path} (${exists ? "present" : "missing"})\n`,
+      ).join(""),
+  );
 }
 
 function cmdStats(flags: Record<string, string | boolean>): void {
@@ -235,6 +301,9 @@ async function main(): Promise<void> {
       break;
     case "stats":
       cmdStats(flags);
+      break;
+    case "doctor":
+      await cmdDoctor(flags);
       break;
     case "recall":
       cmdRecall(positional, flags);

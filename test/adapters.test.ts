@@ -102,7 +102,7 @@ describe("MCP Recall & Status Server", () => {
       const listRaw = handleMcpRequest({ jsonrpc: "2.0", id: 1, method: "tools/list" }, store);
       assert.ok(listRaw);
       const list = JSON.parse(listRaw);
-      assert.equal(list.result.tools.length, 2);
+      assert.equal(list.result.tools.length, 3);
 
       const recallRaw = handleMcpRequest(
         {

@@ -128,7 +128,7 @@ export interface LiveCompactConfig {
   keepRounds: number;
   /** Upper context ceiling where small cuts stop and yield to host full compaction. */
   stopTokens: number;
-  /** Cloud urgent threshold (below this, ordinary cloud turns wait unless draining). */
+  /** Cloud urgent threshold (below this, ordinary cuts wait for a batch). */
   urgentTokens: number;
   /** Maximum new cuts committed in a single request cycle. */
   maxCutsPerTurn: number;

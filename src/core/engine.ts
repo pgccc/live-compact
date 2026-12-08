@@ -208,7 +208,7 @@ export class LiveCompactEngine {
     ledger.cuts = survivingCuts;
 
     // ── Phase B: Plan & Commit New Cuts (strictly right of latest checkpoint) ──
-    const engineMode = resolveEngineMode(this.config.engine, meta.upstreamUrl);
+    const engineMode = resolveEngineMode(this.config.engine, meta.upstreamUrl, meta.model);
     let firstNewCutIndex: number | undefined;
     let newCuts = 0;
     let newSavedTokens = 0;
@@ -228,7 +228,6 @@ export class LiveCompactEngine {
         keepRounds: this.config.keepRounds,
         stopTokens: this.config.stopTokens,
         urgentTokens: this.config.urgentTokens,
-        drain: attempt > 0,
       });
 
       if (!candidate) break;

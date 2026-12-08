@@ -17,7 +17,7 @@
  * 5. Because replacement occurs before entering history, prefix cache remains 100% stable across future turns.
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { resolveConfig, type PartialConfigInput } from "../core/config.js";
 import { buildSingleToolIngressCard } from "../core/plan.js";
@@ -43,10 +43,12 @@ export interface AgyPostToolUseOutput {
 const SKIP_TOOLS = new Set([
   "live_compact_recall",
   "live_compact_status",
+  "live_compact_list",
   "update_focus",
   "update_steps",
   "ask_question",
 ]);
+const TRANSCRIPT_TAIL_BYTES = 2 * 1024 * 1024;
 
 function extractCommandArg(args?: Record<string, unknown>): string {
   if (!args || typeof args !== "object") return "";
@@ -55,6 +57,31 @@ function extractCommandArg(args?: Record<string, unknown>): string {
     if (typeof v === "string" && v.trim()) return v.trim();
   }
   return "";
+}
+
+function readTranscriptTail(path: string): string {
+  const fd = openSync(path, "r");
+  try {
+    const stats = fstatSync(fd);
+    if (!stats.isFile()) return "";
+    const length = Math.min(stats.size, TRANSCRIPT_TAIL_BYTES);
+    const offset = stats.size - length;
+    const buffer = Buffer.allocUnsafe(length);
+    let bytesRead = 0;
+    while (bytesRead < length) {
+      const count = readSync(fd, buffer, bytesRead, length - bytesRead, offset + bytesRead);
+      if (count === 0) break;
+      bytesRead += count;
+    }
+
+    const tail = buffer.subarray(0, bytesRead);
+    // Discard the leading fragment before decoding, including any split UTF-8 sequence.
+    const firstNewline = offset > 0 ? tail.indexOf(0x0a) : -1;
+    if (offset > 0 && firstNewline === -1) return "";
+    return tail.toString("utf8", firstNewline + 1);
+  } finally {
+    closeSync(fd);
+  }
 }
 
 /**
@@ -77,7 +104,7 @@ export function findToolOutputInTranscript(
 
   let raw: string;
   try {
-    raw = readFileSync(target, "utf8");
+    raw = readTranscriptTail(target);
   } catch {
     return null;
   }

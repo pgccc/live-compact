@@ -11,11 +11,14 @@
  * Tools exposed:
  * - live_compact_recall(ref_id, pattern?, start_line?, limit?)
  * - live_compact_status()
+ * - live_compact_list(limit?)
  */
 
 import { createInterface } from "node:readline";
 import { resolveConfig } from "../core/config.js";
 import { ShadowStore } from "../core/shadow.js";
+
+const MAX_LIST_LIMIT = 50;
 
 interface JsonRpcRequest {
   jsonrpc?: string;
@@ -62,6 +65,22 @@ const TOOL_DEFINITIONS = [
     inputSchema: {
       type: "object",
       properties: {},
+    },
+  },
+  {
+    name: "live_compact_list",
+    description: "List recent backup metadata and reference IDs for live_compact_recall, newest first.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: MAX_LIST_LIMIT,
+          default: 20,
+          description: "Maximum number of backups to return.",
+        },
+      },
     },
   },
 ];
@@ -157,6 +176,15 @@ export function handleMcpRequest(req: JsonRpcRequest, store: ShadowStore): strin
             ),
           },
         ],
+      });
+    }
+
+    if (name === "live_compact_list") {
+      const limit = typeof args.limit === "number" && Number.isFinite(args.limit)
+        ? Math.max(1, Math.min(MAX_LIST_LIMIT, Math.trunc(args.limit)))
+        : undefined;
+      return formatJsonRpcResult(id, {
+        content: [{ type: "text", text: JSON.stringify(store.listRecentRefs(limit), null, 2) }],
       });
     }
 

@@ -280,7 +280,6 @@ export interface SelectCutOptions {
   keepRounds: number;
   stopTokens: number;
   urgentTokens: number;
-  drain?: boolean;
 }
 
 /**
@@ -315,10 +314,13 @@ export function selectNextCut(
   })();
 
   const floor = Math.max(lowerBound, firstUser >= 0 ? firstUser + 1 : 0);
+  if (maxEnd < floor) return null;
 
-  // Fast path: if there's an eligible completed round before `kept` that contains
-  // a long read (>= 1000 tokens) or oversized tool result (> pointerTokens), cut that round alone
-  // without pulling in neighboring turns.
+  const isCloud = opts.engine === "cloud";
+  const canCutBatch = !isCloud || opts.totalTokens >= opts.urgentTokens ||
+    spanTokens(items, floor, maxEnd) >= Math.max(opts.chunkMin * 8, 8000);
+
+  // Oversized results bypass batching. Long reads share the ordinary cloud threshold.
   const eligibleRounds = finishedToolRounds(items).filter(
     (r) => r.start >= floor && r.end <= maxEnd,
   );
@@ -349,7 +351,7 @@ export function selectNextCut(
       };
     }
 
-    if (roundHasLongRead(items, round, opts.chunkMin) && round.tokens <= opts.chunkMax) {
+    if (canCutBatch && round.tokens <= opts.chunkMax && roundHasLongRead(items, round, opts.chunkMin)) {
       return {
         start: round.start,
         end: round.end,
@@ -360,17 +362,7 @@ export function selectNextCut(
     }
   }
 
-  if (maxEnd < floor) return null;
-
-  const isCloud = opts.engine !== "local";
-  const draining = Boolean(opts.drain) || opts.totalTokens >= opts.urgentTokens;
-  if (isCloud && !draining) {
-    // Cloud ordinary turns below urgentTokens still cut if there's a big chunk before kept rounds
-    // once totalTokens >= minTokens and eligible history before kept rounds >= chunkMin.
-    // Wait until either urgentTokens or at least chunkMin * 2 accumulated before kept rounds.
-    const availableTokens = spanTokens(items, floor, maxEnd);
-    if (availableTokens < Math.max(opts.chunkMin * 2, 4000)) return null;
-  }
+  if (!canCutBatch) return null;
 
   let end = walkOffTail(items, maxEnd);
   if (end < floor) return null;

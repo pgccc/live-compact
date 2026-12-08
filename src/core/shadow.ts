@@ -39,6 +39,16 @@ export interface ShadowWriteResult {
   error?: string;
 }
 
+export interface ShadowRefMetadata {
+  refId: string;
+  sessionKey: string;
+  protocol: string | null;
+  agent: string | null;
+  originalTokens: number | null;
+  bytes: number;
+  createdAt: string;
+}
+
 export interface RecallQuery {
   refId: string;
   sessionKey?: string;
@@ -405,6 +415,57 @@ export class ShadowStore {
     } catch {}
     out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
     return out;
+  }
+
+  /** List metadata sidecars across sessions without loading archived text. */
+  listRecentRefs(limit = 20): ShadowRefMetadata[] {
+    let sessions;
+    try {
+      sessions = readdirSync(this.shadowRoot, { withFileTypes: true });
+    } catch {
+      return [];
+    }
+
+    const refs: Array<{ ref: ShadowRefMetadata; timestamp: number }> = [];
+    for (const session of sessions) {
+      if (!session.isDirectory()) continue;
+      const dir = join(this.shadowRoot, session.name);
+      let files;
+      try {
+        files = readdirSync(dir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+
+      for (const file of files) {
+        if (!file.isFile() || !file.name.endsWith(".meta.json")) continue;
+        const meta = readJsonRecord(join(dir, file.name));
+        if (!meta) continue;
+        const { refId, sessionKey, protocol, agent, originalTokens, bytes, createdAt } = meta;
+        if (typeof refId !== "string" || typeof sessionKey !== "string" ||
+          typeof bytes !== "number" || !Number.isFinite(bytes) || typeof createdAt !== "string") continue;
+        const timestamp = Date.parse(createdAt);
+        if (!Number.isFinite(timestamp)) continue;
+
+        refs.push({
+          timestamp,
+          ref: {
+            refId,
+            sessionKey,
+            protocol: typeof protocol === "string" ? protocol : null,
+            agent: typeof agent === "string" ? agent : null,
+            originalTokens: typeof originalTokens === "number" && Number.isFinite(originalTokens)
+              ? originalTokens
+              : null,
+            bytes,
+            createdAt,
+          },
+        });
+      }
+    }
+
+    refs.sort((a, b) => b.timestamp - a.timestamp);
+    return refs.slice(0, Math.max(0, limit)).map(({ ref }) => ref);
   }
 
   /**
