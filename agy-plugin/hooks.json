@@ -7,7 +7,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node ../dist/adapters/agy-hook.js",
+            "command": "live-compact agy-hook",
             "timeout": 10
           }
         ]

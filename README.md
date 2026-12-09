@@ -50,7 +50,34 @@ npm test
 
 ## 接入方式
 
-### 方式 A：接入 Magpie（推荐，零额外端口）
+### 方式 A：零配置试用（无 Magpie，不改任何本机配置，退出即清）
+
+```bash
+# 零安装直接体验（或先 npm install -g live-compact）：
+npx live-compact run claude
+npx live-compact run codex
+npx live-compact run agy
+```
+
+自动拉起随进程生死的本地随机端口代理，自动继承你原有的 `ANTHROPIC_BASE_URL` / `openai_base_url` / `GOOGLE_GEMINI_BASE_URL` 并临时挂载 `live_compact_recall` MCP，关闭 CLI 后不留任何进程或配置改动。
+
+### 方式 B：一键常驻模式（无 Magpie，覆盖 Codex Desktop / Claude Desktop / AGY App）
+
+```bash
+npm install -g live-compact
+live-compact enable              # 自动注册 launchd/systemd 常驻代理 + 快照备份 + 增量接入已检测客户端
+live-compact disable             # 一键停止后台服务并按快照还原原始配置
+```
+
+支持按端启用或演练：
+
+```bash
+live-compact enable codex --dry-run
+live-compact enable codex claude
+live-compact service status
+```
+
+### 方式 C：Magpie 原生插件（已有 Magpie 时最省心，零额外端口）
 
 ```bash
 magpie plugin add "$PWD"
@@ -58,25 +85,11 @@ magpie plugin add "$PWD"
 magpie plugin options live-compact '{"agents":["codex"],"minTokens":20000,"keepRounds":3,"engine":"auto"}'
 ```
 
-### 方式 B：独立运行（不依赖 Magpie，或串联到 Magpie）
-
-```bash
-# 直连上游：
-node dist/cli.js start --port 3426 \
-  --anthropic-upstream https://api.anthropic.com \
-  --openai-upstream https://api.openai.com \
-  --gemini-upstream https://generativelanguage.googleapis.com
-
-# 或串联到本机 Magpie（仅启用 Codex）：
-node dist/cli.js start --port 3426 --upstream http://127.0.0.1:3425 --agents codex
-```
-
 查看接入指引、环境体检与统计：
 
 ```bash
-node dist/cli.js doctor
-node dist/cli.js setup
-node dist/cli.js stats
+live-compact doctor
+live-compact stats
 ```
 
 ## 实测数据与对比表

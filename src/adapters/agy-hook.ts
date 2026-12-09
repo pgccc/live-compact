@@ -95,55 +95,58 @@ export function findToolOutputInTranscript(
 ): string | null {
   if (!transcriptPath) return null;
   const fullCandidate = join(dirname(transcriptPath), "transcript_full.jsonl");
-  const target = existsSync(fullCandidate)
-    ? fullCandidate
-    : existsSync(transcriptPath)
-      ? transcriptPath
-      : null;
-  if (!target) return null;
+  const candidates = [fullCandidate, transcriptPath].filter(
+    (p, idx, arr) => existsSync(p) && arr.indexOf(p) === idx,
+  );
+  if (candidates.length === 0) return null;
 
-  let raw: string;
-  try {
-    raw = readTranscriptTail(target);
-  } catch {
-    return null;
-  }
-
-  const lines = raw.trim().split("\n");
-  // Scan from newest entries backwards
-  for (let i = lines.length - 1; i >= Math.max(0, lines.length - 60); i -= 1) {
-    let entry: Record<string, unknown>;
+  for (const target of candidates) {
+    let raw: string;
     try {
-      entry = JSON.parse(lines[i]!) as Record<string, unknown>;
+      raw = readTranscriptTail(target);
     } catch {
       continue;
     }
 
-    const matchByStep = typeof stepIdx === "number" && entry.step_index === stepIdx;
-    const contentStr = typeof entry.content === "string" ? entry.content : "";
-    const rawStr = lines[i]!;
+    const lines = raw.trim().split("\n");
+    const windowStart = Math.max(0, lines.length - 60);
 
-    if (matchByStep && contentStr.length > 0) {
-      return contentStr;
-    }
-
-    if (toolCallId && rawStr.includes(toolCallId)) {
-      if (contentStr.length > 0) return contentStr;
-      // Check nested tool_calls/tool_results arrays if present
-      for (const field of ["tool_results", "tool_calls", "output", "result"]) {
-        const val = entry[field];
-        if (typeof val === "string" && val.length > 0) return val;
-        if (Array.isArray(val)) {
+    // Pass 1: exact toolCallId match first (unambiguous)
+    if (toolCallId) {
+      for (let i = lines.length - 1; i >= windowStart; i -= 1) {
+        let entry: Record<string, unknown>;
+        try {
+          entry = JSON.parse(lines[i]!) as Record<string, unknown>;
+        } catch {
+          continue;
+        }
+        if (entry.tool_call_id === toolCallId || entry.toolCallId === toolCallId) {
+          if (typeof entry.content === "string" && entry.content.length > 0) return entry.content;
+        }
+        for (const field of ["tool_results", "tool_calls"]) {
+          const val = entry[field];
+          if (!Array.isArray(val)) continue;
           for (const item of val) {
-            if (item && typeof item === "object") {
-              const rec = item as Record<string, unknown>;
-              if (rec.id === toolCallId || rec.tool_call_id === toolCallId) {
-                const text = rec.output ?? rec.result ?? rec.content;
-                if (typeof text === "string" && text.length > 0) return text;
-              }
+            if (!item || typeof item !== "object") continue;
+            const rec = item as Record<string, unknown>;
+            if (rec.id === toolCallId || rec.tool_call_id === toolCallId || rec.toolCallId === toolCallId) {
+              const text = rec.output ?? rec.result ?? rec.content;
+              if (typeof text === "string" && text.length > 0) return text;
             }
           }
         }
+      }
+    }
+
+    // Pass 2: fallback by stepIdx only when toolCallId was not provided
+    if (!toolCallId && typeof stepIdx === "number") {
+      for (let i = lines.length - 1; i >= windowStart; i -= 1) {
+        try {
+          const entry = JSON.parse(lines[i]!) as Record<string, unknown>;
+          if (entry.step_index === stepIdx && typeof entry.content === "string" && entry.content.length > 0) {
+            return entry.content;
+          }
+        } catch {}
       }
     }
   }
@@ -223,7 +226,7 @@ export function processAgyPostToolUse(
   return { overwriteResult: card.text };
 }
 
-async function runFromStdin(): Promise<void> {
+export async function runAgyHookFromStdin(): Promise<void> {
   const chunks: Buffer[] = [];
   for await (const chunk of process.stdin) {
     chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
@@ -247,5 +250,5 @@ const isMain =
   (process.argv[1].endsWith("agy-hook.js") || process.argv[1].endsWith("agy-hook.ts"));
 
 if (isMain) {
-  void runFromStdin();
+  void runAgyHookFromStdin();
 }

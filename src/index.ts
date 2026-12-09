@@ -25,7 +25,30 @@ export {
   responsesAdapter,
 } from "./protocols/index.js";
 export { onRequest, onResponse } from "./adapters/magpie.hooks.js";
-export { processAgyPostToolUse } from "./adapters/agy-hook.js";
+export { processAgyPostToolUse, runAgyHookFromStdin } from "./adapters/agy-hook.js";
 export { createLiveCompactProxy } from "./proxy/server.js";
 export { handleMcpRequest, startMcpStdioServer } from "./mcp/server.js";
+export {
+  detectClaudeUpstream,
+  detectCodexUpstream,
+  detectCodexUpstreams,
+  disableClient,
+  enableClient,
+  isSelfProxyUrl,
+  listEnabledClients,
+  readProxyConfig,
+  redactUrlForDisplay,
+  resolveClientPaths,
+  writeProxyConfig,
+} from "./ops/clients.js";
+export { buildRunLaunchSpec, resolveClientBinary, runWrappedClient } from "./ops/runner.js";
+export {
+  buildLaunchdPlist,
+  buildSystemdUnit,
+  getServiceStatus,
+  installService,
+  resolveServicePaths,
+  uninstallService,
+  waitForLiveCompactHealth,
+} from "./ops/service.js";
 export type * from "./core/types.js";

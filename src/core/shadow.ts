@@ -228,7 +228,8 @@ export class ShadowStore {
    * Enforce shadowMaxBytes budget before committing a new backup.
    * Returns false (fail-closed) if enough space cannot be freed without deleting active refs.
    */
-  private enforceQuota(incomingBytes: number): boolean {
+  private enforceQuota(incomingBytes: number, extraProtected?: ReadonlySet<string>): boolean {
+    if (incomingBytes > this.maxBytes) return false;
     if (!existsSync(this.shadowRoot)) return true;
     const files: Array<{ path: string; size: number; mtimeMs: number }> = [];
     let total = 0;
@@ -257,6 +258,16 @@ export class ShadowStore {
     if (total + incomingBytes <= this.maxBytes) return true;
 
     const activeRefs = this.collectActiveRefs();
+    if (extraProtected) {
+      for (const p of extraProtected) activeRefs.add(p);
+    }
+    // Feasibility check BEFORE deleting anything: never evict old backups if incoming still cannot fit
+    let activeTotal = 0;
+    for (const f of files) {
+      if (activeRefs.has(f.path)) activeTotal += f.size;
+    }
+    if (activeTotal + incomingBytes > this.maxBytes) return false;
+
     const targetBytes = Math.floor(this.maxBytes * 0.8);
     // Evict oldest unreferenced backups first
     files.sort((a, b) => a.mtimeMs - b.mtimeMs);
@@ -277,6 +288,20 @@ export class ShadowStore {
   }
 
   /**
+   * Verify that a session's shadow backup file is still present and readable as a regular file.
+   */
+  hasBackup(sessionKey: string, fileName: string | undefined): boolean {
+    if (!fileName || !/^[a-zA-Z0-9._-]+$/.test(fileName)) return false;
+    const fullPath = join(this.sessionShadowDir(sessionKey), fileName);
+    try {
+      const st = lstatSync(fullPath);
+      return st.isFile() && !st.isSymbolicLink();
+    } catch {
+      return false;
+    }
+  }
+
+  /**
    * Fail-closed backup write with SHA-256 read-back verification.
    */
   writeBackup(
@@ -284,6 +309,7 @@ export class ShadowStore {
     refId: string,
     body: string,
     meta: Record<string, unknown> = {},
+    extraProtected?: ReadonlySet<string>,
   ): ShadowWriteResult {
     const buf = Buffer.from(body, "utf8");
     const expectedHash = sha256Hex(buf);
@@ -303,7 +329,7 @@ export class ShadowStore {
       };
     }
 
-    if (!this.enforceQuota(buf.byteLength)) {
+    if (!this.enforceQuota(buf.byteLength, extraProtected)) {
       return {
         ok: false,
         refId,

@@ -18,6 +18,14 @@
     "live-compact": "./dist/cli.js",
     "live-compact-mcp": "./dist/mcp/server.js"
   },
+  "files": [
+    "dist/",
+    "src/",
+    "agy-plugin/",
+    "README.md",
+    "docs/BENCHMARK.md",
+    "LICENSE"
+  ],
   "magpie": {
     "hooks": "./src/adapters/magpie.hooks.ts",
     "options": {
@@ -35,10 +43,11 @@
     }
   },
   "scripts": {
+    "prepare": "npm run build",
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit -p tsconfig.test.json",
     "test": "tsc -p tsconfig.test.json && node --test dist-test/test/*.test.js",
-    "test:src": "node --experimental-strip-types --test test/*.test.ts"
+    "prepublishOnly": "npm run typecheck && npm run build && npm test"
   },
   "engines": {
     "node": ">=22.18.0"

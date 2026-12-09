@@ -14,7 +14,9 @@
  * - live_compact_list(limit?)
  */
 
+import { realpathSync } from "node:fs";
 import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
 import { resolveConfig } from "../core/config.js";
 import { ShadowStore } from "../core/shadow.js";
 
@@ -213,13 +215,16 @@ export function startMcpStdioServer(): void {
   });
 }
 
-// Execute when invoked directly as CLI binary
-const isMain =
-  typeof process.argv[1] === "string" &&
-  (process.argv[1].endsWith("server.js") ||
-    process.argv[1].endsWith("server.ts") ||
-    process.argv[1].endsWith("live-compact-mcp"));
+// Execute only when this exact module is invoked directly as CLI binary (never on library import)
+function isDirectEntry(): boolean {
+  if (typeof process.argv[1] !== "string" || !process.argv[1]) return false;
+  try {
+    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1]);
+  } catch {
+    return false;
+  }
+}
 
-if (isMain) {
+if (isDirectEntry()) {
   startMcpStdioServer();
 }

@@ -165,6 +165,11 @@ export class LiveCompactEngine {
         break;
       }
 
+      // Fail-closed: if the archived backup file is missing, stop replaying cuts that promise recall
+      if (cut.shadowFile && !this.store.hasBackup(sessionKey, cut.shadowFile)) {
+        break;
+      }
+
       const endIdx = matchedStart + cut.spanLength - 1;
       const origStart = slices[matchedStart]!.origStart;
       const origEnd = slices[endIdx]!.origEnd;
@@ -212,6 +217,7 @@ export class LiveCompactEngine {
     let firstNewCutIndex: number | undefined;
     let newCuts = 0;
     let newSavedTokens = 0;
+    const inFlightBackups = new Set<string>();
 
     for (let attempt = 0; attempt < this.config.maxCutsPerTurn; attempt += 1) {
       const currentItems = slices.map((s) => s.item);
@@ -262,20 +268,27 @@ export class LiveCompactEngine {
 
       // Write and SHA-256 verify shadow backup BEFORE mutating context (fail-closed)
       const shadowBody = formatShadowBackup(spanItems, refId);
-      const backup = this.store.writeBackup(sessionKey, refId, shadowBody, {
-        protocol: meta.protocol,
-        agent: meta.agent ?? "unknown",
-        model: meta.model ?? "",
-        origStart: slices[candidate.start]!.origStart,
-        origEnd: slices[candidate.end]!.origEnd,
-        originalTokens: candidate.tokens,
-        cardTokens,
-      });
+      const backup = this.store.writeBackup(
+        sessionKey,
+        refId,
+        shadowBody,
+        {
+          protocol: meta.protocol,
+          agent: meta.agent ?? "unknown",
+          model: meta.model ?? "",
+          origStart: slices[candidate.start]!.origStart,
+          origEnd: slices[candidate.end]!.origEnd,
+          originalTokens: candidate.tokens,
+          cardTokens,
+        },
+        inFlightBackups,
+      );
 
       if (!backup.ok) {
         // Fail-closed: backup failed -> leave original span intact
         break;
       }
+      inFlightBackups.add(backup.fullPath);
 
       const origStart = slices[candidate.start]!.origStart;
       const origEnd = slices[candidate.end]!.origEnd;

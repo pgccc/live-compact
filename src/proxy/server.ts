@@ -10,11 +10,13 @@
  * - Health & Stats:      /_live_compact/health, /_live_compact/stats
  */
 
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { once } from "node:events";
+import { createServer, type IncomingHttpHeaders, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { brotliDecompressSync, gunzipSync, inflateSync, zstdDecompressSync } from "node:zlib";
 import type { PartialConfigInput } from "../core/config.js";
 import { LiveCompactEngine } from "../core/engine.js";
 import type { CompactOutcome, ProtocolKind, UsageObservation } from "../core/types.js";
+import { isSelfProxyUrl, redactUrlForDisplay } from "../ops/clients.js";
 import { detectProtocolFromPath, getProtocolAdapter } from "../protocols/index.js";
 
 export interface ProxyServerOptions {
@@ -24,6 +26,8 @@ export interface ProxyServerOptions {
   upstream?: string;
   /** Protocol-specific upstream overrides. */
   anthropicUpstream?: string;
+  /** Dedicated upstream for Codex /backend-api/codex/* routes (default: https://chatgpt.com). */
+  codexUpstream?: string;
   openaiUpstream?: string;
   geminiUpstream?: string;
   compactOptions?: PartialConfigInput;
@@ -113,17 +117,51 @@ function inferSessionHint(req: IncomingMessage, body: Record<string, unknown>): 
   return undefined;
 }
 
+function inferRoutingFamily(
+  reqUrl: string,
+  headers: IncomingHttpHeaders,
+  protocol: ProtocolKind | null,
+): "anthropic" | "codex" | "gemini" | "openai" {
+  const cleanPath = reqUrl.split("?")[0] || "/";
+  if (cleanPath.startsWith("/backend-api/codex")) return "codex";
+  if (protocol === "anthropic" || cleanPath.includes("/messages")) return "anthropic";
+  if (
+    protocol === "gemini" ||
+    cleanPath.includes(":generateContent") ||
+    cleanPath.includes(":streamGenerateContent") ||
+    cleanPath.startsWith("/v1beta/models") ||
+    Boolean(headers["x-goog-api-key"])
+  ) {
+    return "gemini";
+  }
+  if (Boolean(headers["anthropic-version"]) || Boolean(headers["anthropic-beta"])) {
+    return "anthropic";
+  }
+  const ua = String(headers["user-agent"] || "").toLowerCase();
+  if (ua.includes("claude") && !cleanPath.startsWith("/v1/responses")) {
+    return "anthropic";
+  }
+  return "openai";
+}
+
 function resolveUpstreamUrl(
   reqUrl: string,
+  headers: IncomingHttpHeaders,
   protocol: ProtocolKind | null,
   opts: ProxyServerOptions,
 ): string {
   const unified = opts.upstream?.replace(/\/+$/, "");
+  const family = inferRoutingFamily(reqUrl, headers, protocol);
   let base: string;
-  if (protocol === "anthropic") {
+  if (family === "anthropic") {
     base = (opts.anthropicUpstream || unified || "https://api.anthropic.com").replace(/\/+$/, "");
-  } else if (protocol === "gemini") {
-    base = (opts.geminiUpstream || unified || "https://generativelanguage.googleapis.com").replace(/\/+$/, "");
+  } else if (family === "codex") {
+    base = (opts.codexUpstream || unified || "https://chatgpt.com").replace(/\/+$/, "");
+  } else if (family === "gemini") {
+    base = (opts.geminiUpstream || unified || "https://generativelanguage.googleapis.com").replace(
+      /\/+$/,
+      "",
+    );
   } else {
     base = (opts.openaiUpstream || unified || "https://api.openai.com").replace(/\/+$/, "");
   }
@@ -218,6 +256,7 @@ export function createLiveCompactProxy(options: ProxyServerOptions = {}): {
   const host = options.host || "127.0.0.1";
   const port = options.port ?? 3426;
   const engine = new LiveCompactEngine(options.compactOptions);
+  let boundPort = port;
 
   const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     const reqUrl = req.url || "/";
@@ -228,6 +267,7 @@ export function createLiveCompactProxy(options: ProxyServerOptions = {}): {
       res.end(
         JSON.stringify({
           ok: true,
+          service: "live-compact-proxy",
           version: "0.1.0",
           enabled: engine.config.enabled,
           minTokens: engine.config.minTokens,
@@ -244,7 +284,27 @@ export function createLiveCompactProxy(options: ProxyServerOptions = {}): {
     }
 
     const protocol = method === "POST" ? detectProtocolFromPath(reqUrl) : null;
-    const targetUrl = resolveUpstreamUrl(reqUrl, protocol, options);
+    const targetUrl = resolveUpstreamUrl(reqUrl, req.headers, protocol, options);
+
+    // Unified anti-self-loop guard: reject forwarding back to ourselves or exceeding hop limit
+    const incomingHops = Number(req.headers["x-live-compact-hop"] || "0");
+    if (isSelfProxyUrl(targetUrl, boundPort) || (Number.isFinite(incomingHops) && incomingHops >= 2)) {
+      res.writeHead(508, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          error: {
+            message: `live-compact-proxy loop detected: refusing to forward to ${redactUrlForDisplay(targetUrl)}`,
+          },
+        }),
+      );
+      return;
+    }
+
+    const ac = new AbortController();
+    const onClose = () => {
+      if (!res.writableEnded) ac.abort();
+    };
+    res.on("close", onClose);
 
     let bodyBuf: Buffer | undefined;
     let outcome: CompactOutcome | undefined;
@@ -292,12 +352,14 @@ export function createLiveCompactProxy(options: ProxyServerOptions = {}): {
           forwardHeaders.set(k, v);
         }
       }
+      forwardHeaders.set("x-live-compact-hop", String((Number.isFinite(incomingHops) ? incomingHops : 0) + 1));
 
       const upstreamResp = await fetch(targetUrl, {
         method,
         headers: forwardHeaders,
         body: bodyBuf ? new Uint8Array(bodyBuf) : undefined,
         redirect: "manual",
+        signal: ac.signal,
       });
 
       const respHeaders: Record<string, string | string[]> = {};
@@ -322,20 +384,34 @@ export function createLiveCompactProxy(options: ProxyServerOptions = {}): {
       if (isStream) {
         const reader = upstreamResp.body.getReader();
         const usage = protocol ? createSseUsageAccumulator(protocol) : undefined;
-
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          res.write(Buffer.from(value));
-          usage?.push(value);
+        let completed = false;
+        try {
+          while (!ac.signal.aborted) {
+            const { done, value } = await reader.read();
+            if (done) {
+              completed = true;
+              break;
+            }
+            const ok = res.write(Buffer.from(value));
+            usage?.push(value);
+            if (!ok && !ac.signal.aborted) {
+              await once(res, "drain");
+            }
+          }
+        } finally {
+          if (!completed) {
+            await reader.cancel().catch(() => {});
+          }
         }
-        const observation = usage?.finish({ sessionKey, agent, model });
-        if (observation) engine.store.recordUsage(observation);
-        res.end();
+        if (completed) {
+          const observation = usage?.finish({ sessionKey, agent, model });
+          if (observation) engine.store.recordUsage(observation);
+        }
+        if (!res.writableEnded) res.end();
       } else {
         const ab = await upstreamResp.arrayBuffer();
         const outBuf = Buffer.from(ab);
-        res.end(outBuf);
+        if (!res.writableEnded) res.end(outBuf);
         if (protocol && respContentType.includes("application/json")) {
           try {
             const parsedReply = JSON.parse(outBuf.toString("utf8"));
@@ -344,6 +420,10 @@ export function createLiveCompactProxy(options: ProxyServerOptions = {}): {
         }
       }
     } catch (error) {
+      if (ac.signal.aborted) {
+        if (!res.writableEnded) res.end();
+        return;
+      }
       const message = error instanceof Error ? error.message : String(error);
       if (!res.headersSent) {
         res.writeHead(502, {
@@ -351,9 +431,11 @@ export function createLiveCompactProxy(options: ProxyServerOptions = {}): {
           ...(protocol && compactHeaders(outcome)),
         });
         res.end(JSON.stringify({ error: { message: `live-compact-proxy upstream error: ${message}` } }));
-      } else {
+      } else if (!res.writableEnded) {
         res.end();
       }
+    } finally {
+      res.off("close", onClose);
     }
   });
 
@@ -373,12 +455,13 @@ export function createLiveCompactProxy(options: ProxyServerOptions = {}): {
         server.once("error", reject);
         server.listen(port, host, () => {
           const addr = server.address();
-          const actualPort = typeof addr === "object" && addr ? addr.port : port;
-          resolve({ host, port: actualPort });
+          boundPort = typeof addr === "object" && addr ? addr.port : port;
+          resolve({ host, port: boundPort });
         });
       }),
     close: () =>
       new Promise((resolve, reject) => {
+        server.closeAllConnections?.();
         server.close((err) => (err ? reject(err) : resolve()));
       }),
   };
