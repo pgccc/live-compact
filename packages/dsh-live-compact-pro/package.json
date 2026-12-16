@@ -1,0 +1,28 @@
+{
+  "name": "dsh-live-compact-pro",
+  "version": "0.1.0",
+  "description": "Live Compact Pro · 本地压缩旧工具输出，保留近期步骤，按需回查原文。Native tool history compaction for DeepSeek Harness.",
+  "license": "MIT",
+  "author": "pgccc",
+  "type": "module",
+  "main": "./dist/index.js",
+  "exports": { ".": "./dist/index.js", "./package.json": "./package.json", "./locale/*.json": "./locale/*.json" },
+  "files": ["dist/index.js", "dist/LICENSE", "cordis.patch.yml", "icon.svg", "locale/*.json"],
+  "icon": "icon.svg",
+  "keywords": ["dsh-plugin", "deepseek-harness", "compaction", "live-compact"],
+  "engines": { "dsh": "^0.3.0-rc.3", "node": ">=22.19" },
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-llm": "^0.3.0-rc.3",
+    "@deepseek-ai/dsh-compaction": "^0.3.0-rc.3",
+    "@deepseek-ai/dsh-tools": "^0.3.0-rc.3",
+    "@deepseek-ai/schemastery": "^3.20.1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/pgccc/live-compact.git",
+    "directory": "packages/dsh-live-compact-pro"
+  },
+  "homepage": "https://github.com/pgccc/live-compact/tree/main/packages/dsh-live-compact-pro",
+  "publishConfig": { "access": "public" }
+}

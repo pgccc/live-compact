@@ -11,6 +11,7 @@ Inspired by [Tranquillitatis-Lab/dsh-live-compact](https://github.com/Tranquilli
 | Codex CLI and Codex Desktop | Responses API at `/v1/responses` or `/backend-api/codex/responses` |
 | Claude Code CLI and Claude Desktop | Messages API at `/v1/messages`, including Code, Chat, and Cowork |
 | Antigravity (AGY app, CLI, and IDE) | Chat Completions or Gemini gateways for history compaction. With Google sign-in, the `PostToolUse` hook shortens large results as they arrive. |
+| DeepSeek Harness (DSH) | [Native plugin and local Discover installation](packages/dsh-live-compact-pro/README.md). Use `/live-compact` to view statistics. |
 
 ## Set up Codex
 

@@ -1,0 +1,31 @@
+import { build } from "esbuild";
+import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+
+const dir = fileURLToPath(new URL("../packages/dsh-live-compact-pro/", import.meta.url));
+const pkg = JSON.parse(await readFile(dir + "package.json", "utf8"));
+await build({
+  entryPoints: [dir + "plugin.js"], outfile: dir + "dist/index.js",
+  bundle: true, platform: "node", format: "esm", target: "node22",
+  external: Object.keys(pkg.peerDependencies),
+});
+await copyFile(new URL("../LICENSE", import.meta.url), dir + "dist/LICENSE");
+const out = fileURLToPath(new URL("../.build/dsh/", import.meta.url));
+await mkdir(out, { recursive: true });
+const icon = await readFile(dir + pkg.icon);
+const index = {
+  format: 1, title: "Live Compact",
+  plugins: [{
+    name: pkg.name, title: { en: "Live Compact Pro", zh: "Live Compact Pro · 边做边压" },
+    description: {
+      en: "Compact older tool results locally and recall the original lines on demand.",
+      zh: "在本机压缩旧工具输出，保留最近步骤，按需回查原文。",
+    },
+    author: pkg.author, homepage: pkg.homepage, icon: "data:image/svg+xml;base64," + icon.toString("base64"),
+    versions: [{
+      version: pkg.version, engines: { dsh: pkg.engines.dsh },
+      publishTimestamp: Math.floor(Date.now() / 1000), source: { type: "npm" },
+    }],
+  }],
+};
+await writeFile(out + "index.json", JSON.stringify(index, null, 2) + "\n");

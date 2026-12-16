@@ -7,6 +7,7 @@
 - **Codex CLI** & **Codex Desktop**（OpenAI Responses API：`/v1/responses`、`/backend-api/codex/responses`）
 - **Claude Code CLI** & **Claude Desktop**（Anthropic Messages API：`/v1/messages`，含 Code / Chat / Cowork）
 - **Antigravity (AGY App / CLI / IDE)**（网关模式走 OpenAI Chat / Gemini API 实现完整滞后回切；1P Google 登录模式走官方 `PostToolUse` Hook 实现入口大输出压缩）
+- **DeepSeek Harness (DSH)**（[原生插件安装与市场测试](packages/dsh-live-compact-pro/README.md)，在 DSH 内直接处理工具历史，输入 `/live-compact` 查看统计）
 
 ## 一条命令接入 Codex
 

@@ -64,7 +64,11 @@
     "test": "tsc -p tsconfig.test.json && node --test dist-test/test/*.test.js",
     "prepublishOnly": "npm run typecheck && npm run build && npm test && npm run test:installer",
     "test:installer": "node --test scripts/installer.test.mjs",
-    "setup:codex": "npm install --include=dev --no-audit --no-fund && node dist/live-compact.mjs"
+    "setup:codex": "npm install --include=dev --no-audit --no-fund && node dist/live-compact.mjs",
+    "build:dsh": "node scripts/build-dsh.mjs",
+    "pack:dsh": "npm run build:dsh && npm pack ./packages/dsh-live-compact-pro --pack-destination .build/dsh",
+    "market:dsh": "npm run pack:dsh && node scripts/dsh-market.mjs",
+    "test:dsh": "npm run pack:dsh && node scripts/test-dsh.mjs"
   },
   "engines": {
     "node": ">=22.18.0"
