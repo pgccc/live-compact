@@ -71,7 +71,7 @@ live-compact run codex --no-mcp
 - **Inspect decisions.** The `x-live-compact-adaptive` response header reports `unpriced`, `warming`, or `active`. Active means the proxy can evaluate cuts.
 - **Override defaults.** Set `--cache-read-ratio` for manual pricing. Use `--no-adaptive`, `LIVE_COMPACT_ADAPTIVE=false`, or the proxy's `adaptive` setting to disable adaptive decisions. Local inference, other protocols, direct SDK calls, and the native Magpie plugin do not fetch prices automatically.
 
-In the [360-request Vue and D3 comparison](docs/ADAPTIVE_AB.md), both groups reproduced 23 of 24 lines exactly in long sessions. Adaptive mode cost 36.16% less at gateway list prices. Repricing the control group's three largest misses as cache hits reduced the estimated savings to 16.54%. Neither group compacted the short sessions, and both scored 12/12. Results depend on the workload.
+In the [360-request Vue and D3 comparison](docs/ADAPTIVE_AB.md#english), both groups reproduced 23 of 24 lines exactly in long sessions. Adaptive mode cost 36.16% less at gateway list prices. Repricing the control group's three largest misses as cache hits reduced the estimated savings to 16.54%. Neither group compacted the short sessions, and both scored 12/12. Results depend on the workload.
 
 In automatic mode, the proxy treats aliases such as `namespace/model` as cloud models. Set `LIVE_COMPACT_ENGINE=local` if your local model uses this naming scheme. Price lookup and forwarding use the full ID. The model field in `doctor`, cut logs, and backup metadata shows only the last segment.
 
@@ -102,13 +102,13 @@ Later cuts in the same request fall within the invalidated suffix, so the engine
 
 The formula covers input costs. Automatic recall adds the reserves described below. Cache writes are not priced separately. The `x-live-compact-cache-decision` header reports `allow` or `defer` when a decision is made.
 
-For short sessions with inexpensive cache reads, leaving compaction off can cost less. In a [three-way Codex comparison](docs/CODEX_AB.md), cost-aware compaction cost 11.3% less than length-based compaction and 14.4% more than leaving compaction off. With cost-aware compaction, the model retrieved and reproduced 11 of 12 previously unmentioned source lines.
+For short sessions with inexpensive cache reads, leaving compaction off can cost less. In a [three-way Codex comparison](docs/CODEX_AB.md#english), cost-aware compaction cost 11.3% less than length-based compaction and 14.4% more than leaving compaction off. With cost-aware compaction, the model retrieved and reproduced 11 of 12 previously unmentioned source lines.
 
 ## Automatic recall in Codex
 
 When Codex resends the full history, the proxy searches verified tool output that compaction would replace. It inserts matching lines as a separate evidence block immediately before the relevant question, then replays that placement on subsequent requests. It searches only this session's tool text and leaves other sessions, hidden reasoning, and the working tree alone.
 
-This manual example uses the settings from the [long-session experiment](docs/LONG_AB.md). Adjust the price ratios for your model.
+This manual example uses the settings from the [long-session experiment](docs/LONG_AB.md#english). Adjust the price ratios for your model.
 
 ```bash
 node dist/cli.js run codex --auto-recall --no-mcp \
@@ -203,8 +203,8 @@ live-compact stats
 
 ## Benchmarks
 
-The [historical Codex comparison and offline tests](docs/BENCHMARK.md) measure answer accuracy, text visible in the forwarded request, and backup retrieval separately. In the historical trial both groups answered all six questions correctly. Compaction reduced total input by 30.7% and increased uncached input by 49,778 tokens.
+The [historical Codex comparison and offline tests](docs/BENCHMARK.md#english) measure answer accuracy, text visible in the forwarded request, and backup retrieval separately. In the historical trial both groups answered all six questions correctly. Compaction reduced total input by 30.7% and increased uncached input by 49,778 tokens.
 
 Run `npm run bench -- 1` to repeat the offline test with seed 1. Change the seed to try a different sample. This test needs no model or API key.
 
-The linked reports are in Chinese and include CSV data for the online comparisons. Those experiments make paid requests. Set `LIVE_COMPACT_BENCH_MODEL` to the exact gateway catalog ID before running them. The scripts check the recorded price assumptions before sending inference requests. Keep raw sessions and gateway logs private.
+Each report includes Chinese and English sections. The online comparisons also include per-request CSV files. Those experiments make paid requests. Set `LIVE_COMPACT_BENCH_MODEL` to the exact gateway catalog ID before running them. The scripts check the recorded price assumptions before sending inference requests. Keep raw sessions and gateway logs private.
