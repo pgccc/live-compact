@@ -1,10 +1,12 @@
 # Live Compact Pro for DeepSeek Harness
 
-把较早的工具调用和输出压缩为摘录卡，按需回查原文。复用 [live-compact](https://github.com/pgccc/live-compact) 的选段、摘录、成本判断和备份逻辑。插件直接写入 DSH 的会话历史，无需代理、额外密钥或摘要模型。已在 DSH 0.3.0-rc.3 测试。
+把较早的工具调用和输出压缩为摘录卡，按需回查原文。复用 [live-compact](https://github.com/pgccc/live-compact) 的选段、摘录、成本判断和备份逻辑。插件直接写入 DSH 的会话历史，无需代理、额外密钥或摘要模型。
 
-## 0.2.2 默认优先保留近期工作
+插件 0.2.3 将 DSH 版本范围放宽至 `>=0.3.0-rc.1`，包含 0.3.0 的各个 RC、正式版及后续版本，不设上限。已在 DSH 0.3.0 的 rc.1、rc.2 和 rc.3 上通过集成测试。
 
-本版沿用 0.2.1 的触发频率设置。读取文件和搜索时，带连字符的 `touch-target` 等关键词不再被识别为 `touch` 命令。成功输出中的疑似诊断词会保留命中行与前后各两行，空间不足则保留该轮。明确失败、修改操作和近期使用的文件仍受保护。摘录已显示的单项调用省去重复的命令清单。
+## 默认优先保留近期工作
+
+读取文件和搜索时，带连字符的 `touch-target` 等关键词不再被识别为 `touch` 命令。成功输出中的疑似诊断词会保留命中行与前后各两行，空间不足则保留该轮。明确失败、修改操作和近期使用的文件仍受保护。摘录已显示的单项调用省去重复的命令清单。
 
 DSH 使用当前模型的 `request/context` 窗口。切换模型或窗口未知时，等宿主提供该模型的窗口，或使用配置中的 `contextWindow`。最低输入量默认 20,000 tokens。
 
@@ -24,13 +26,13 @@ DSH 使用当前模型的 `request/context` 窗口。切换模型或窗口未知
 
 ## 从 npm 安装
 
-桌面版打开「插件 → 添加插件」，输入 `dsh-live-compact-pro@0.2.2`，确认安装并启用。按提示重启后，在会话里输入 `/live-compact` 查看统计。
+桌面版打开「插件 → 添加插件」，输入 `dsh-live-compact-pro@0.2.3`，确认安装并启用。按提示重启后，在会话里输入 `/live-compact` 查看统计。
 
 网页版和无界面模式分别使用以下命令，选择正在使用的 profile 即可。
 
 ```sh
-dsh plugin --profile web add dsh-live-compact-pro@0.2.2
-dsh plugin --profile headless add dsh-live-compact-pro@0.2.2
+dsh plugin --profile web add dsh-live-compact-pro@0.2.3
+dsh plugin --profile headless add dsh-live-compact-pro@0.2.3
 ```
 
 ## 从源码构建和本机安装
@@ -44,7 +46,7 @@ npm run pack:dsh
 
 - **桌面版**　在「插件 → 添加插件」粘贴 `packages/dsh-live-compact-pro` 的绝对目录，确认安装并启用。请保留该目录和编译产物。桌面版通过应用管理自己的 profile。
 - **本机商店**　在仓库根目录运行 `npm run market:dsh`。在「插件 → 实验性插件」开启自定义插件市场，然后在「发现 → 添加索引源」粘贴 `http://127.0.0.1:3437/index.json`，搜索 Live Compact Pro，点击安装并确认。端口被占用时用 `PORT=3438 npm run market:dsh`。安装后可移除本地索引并按 Ctrl+C 关闭服务。重新从本地索引下载安装需重新启动服务。
-- **命令行**　在仓库根目录执行 `dsh plugin --profile headless add "$PWD/.build/dsh/dsh-live-compact-pro-0.2.2.tgz"`。网页版把 headless 换成 web。
+- **命令行**　在仓库根目录执行 `dsh plugin --profile headless add "$PWD/.build/dsh/dsh-live-compact-pro-0.2.3.tgz"`。网页版把 headless 换成 web。
 
 三种方式任选一种。按 DSH 提示重启或重新加载。建议先开新会话试用，避免与其他自动压缩插件同时使用。插件保留 DSH 自带的压力保护和 `/compact`。
 
@@ -84,6 +86,8 @@ npm run pack:dsh
 
 ## English quick start
 
-Ordinary pruning starts at 60% of the smaller of 160,000 tokens and the actual window. Keep ten recent rounds and wait ten replies between ordinary batches. High and emergency pressure use 75% and 85% of actual capacity. In Desktop, open **Plugins → Add plugin**, enter `dsh-live-compact-pro@0.2.2` and enable it. For the web profile, run `dsh plugin --profile web add dsh-live-compact-pro@0.2.2`. The following steps are only needed for a local build.
+Plugin 0.2.3 declares DSH `>=0.3.0-rc.1` with no upper bound. Integration tests passed on DSH 0.3.0-rc.1, 0.3.0-rc.2 and 0.3.0-rc.3.
+
+Ordinary pruning starts at 60% of the smaller of 160,000 tokens and the actual window. Keep ten recent rounds and wait ten replies between ordinary batches. High and emergency pressure use 75% and 85% of actual capacity. In Desktop, open **Plugins → Add plugin**, enter `dsh-live-compact-pro@0.2.3` and enable it. For the web profile, run `dsh plugin --profile web add dsh-live-compact-pro@0.2.3`. The following steps are only needed for a local build.
 
 Run `npm ci` and `npm run pack:dsh` at the repository root. In Desktop, use **Plugins → Add plugin** with the absolute path to `packages/dsh-live-compact-pro`. For local Discover, run `npm run market:dsh` and add the printed index URL. Use `/live-compact` for statistics. Older tool results are replaced by persistent excerpts. Text backups under `$DSH_HOME/dsh-live-compact-pro` may contain sensitive logs. Uninstalling stops new replacements and removes the recall tool. Existing cards and backups remain.
