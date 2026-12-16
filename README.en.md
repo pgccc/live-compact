@@ -1,0 +1,210 @@
+# live-compact
+
+[简体中文](README.md) | English
+
+Live Compact shortens older tool output as a conversation grows. It keeps recent turns intact, reuses earlier excerpts to preserve the prompt cache, and saves the original text locally for recall. It runs as a standalone proxy with no external runtime dependencies or as a native Magpie gateway plugin.
+
+Inspired by [Tranquillitatis-Lab/dsh-live-compact](https://github.com/Tranquillitatis-Lab/dsh-live-compact).
+
+| Client | Integration |
+|---|---|
+| Codex CLI and Codex Desktop | Responses API at `/v1/responses` or `/backend-api/codex/responses` |
+| Claude Code CLI and Claude Desktop | Messages API at `/v1/messages`, including Code, Chat, and Cowork |
+| Antigravity (AGY app, CLI, and IDE) | Chat Completions or Gemini gateways for history compaction. With Google sign-in, the `PostToolUse` hook shortens large results as they arrive. |
+
+## Set up Codex
+
+You need Node.js 22.18 or later and a working Codex installation. Persistent setup supports macOS and Linux with a systemd user service. Run this once from any directory, including a checkout of this repository.
+
+```bash
+npx --yes live-compact@latest init
+```
+
+Keep `@latest` so npx resolves the npm release tag. Inside a checkout, `@1` can match the local package before its command is available. If your private registry lacks the package, use the offline installer below.
+
+Reopen Codex and use the CLI or desktop app as usual. The installer configures Codex for the current user, preserving the selected model, upstream, and RTK settings. It leaves Claude and AGY alone. You can remove the source checkout after installation.
+
+The installer saves a standalone runtime, backs up the Codex configuration, sets up the local proxy and MCP server, enables startup at login, and checks service health. On first install it tries `127.0.0.1:3426` and picks an available port if necessary. Run `init` again to update the runtime. Installing the npm dependency alone leaves client settings unchanged.
+
+**Privacy.** Requests pass through the local proxy to the configured upstream. Excerpts and backups can contain sensitive tool output, logs, and reasoning summaries. Review them before sharing.
+
+**Offline installation.** Download the [v1.0.1 standalone installer](https://github.com/pgccc/live-compact/releases/download/v1.0.1/live-compact.mjs) and run `node live-compact.mjs`. You can delete the downloaded copy afterward. Keep Node.js and the installed runtime.
+
+| Task | Command |
+|---|---|
+| Preview changes | `npx --yes live-compact@latest init --dry-run` |
+| Check service health | `npx --yes live-compact@latest status` |
+| View statistics | `npx --yes live-compact@latest stats` |
+| Remove the integration, login service, and runtime | `npx --yes live-compact@latest uninstall` |
+
+Uninstall before removing Node.js or the runtime so Codex can reconnect to its original upstream. Uninstall retains local history and statistics. If the configuration is unchanged, it restores the original snapshot. If you edited it, it reverts only the managed settings. Preview the changes first if you use a custom configuration directory or upstream.
+
+## Try one session
+
+```bash
+npx --yes live-compact@latest run codex
+```
+
+Replace `codex` with `claude` or `agy` to launch another CLI. From a checkout, use `npm run quickstart -- codex` for a single session or `npm run setup:codex` for persistent setup.
+
+## How compaction works
+
+**Compaction is lossy.** The proxy replaces selected older tool turns with excerpt cards. The model sees only the rewritten request for that turn. Codex can retrieve relevant text automatically, and you can inspect backups through MCP or the CLI. HTTP decompression only lets the proxy read encoded request bodies.
+
+1. **Select older turns.** The engine estimates tokens from character counts. By default it starts considering new cuts at 20,000 tokens and protects the latest user message and three complete tool rounds. Cloud mode usually waits for 8,000 eligible tokens and relaxes that threshold at 48,000 total tokens. It processes eligible long reads oldest first, adding up to three cards per request. Responses requests with `previous_response_id` pass through unchanged.
+2. **Build excerpts.** The engine keeps short results when possible. For longer output it typically keeps the first two and last six meaningful lines, plus up to two middle lines matching identifiers in the current question. Successful results over 32,000 estimated tokens may become a reference alone. If important failure diagnostics cannot fit, the engine skips that cut.
+3. **Verify the backup.** Before replacing text, the engine writes a local copy, reads it back, and checks its SHA-256 hash. Backups contain parsed text and may omit attachments or other parts of the original request. The default quota is 256 MiB. Rotation protects active records. Query a backup with `live_compact_recall(ref_id, pattern?, start_line?, limit?)`.
+4. **Reuse the prefix.** On later requests, the engine matches fingerprints of the replaced range and its predecessor, then replays matching cards byte for byte. New cuts follow the last card. A cut can still invalidate the cached suffix, so both cache pricing and misses affect cost.
+
+## Adaptive mode for Codex
+
+The standalone proxy enables adaptive decisions and local automatic recall by default for cloud Responses requests. It uses the model already selected in Codex. You can try it without the optional MCP integration.
+
+```bash
+live-compact run codex --no-mcp
+```
+
+- **Check prices.** Run `live-compact doctor` to count priced models on the local Magpie gateway. Use `live-compact doctor --model "MODEL_ID"` with the exact catalog ID to check price ratios without sending an inference request.
+- **Look up the selected model.** The proxy reads `pricing.prompt`, `input_cache_read`, and `completion` from the upstream's same-origin `/v1/models` catalog. It sends no client headers, credentials, or prompts, rejects redirects, and times out after 1.2 seconds. It caches a nonempty catalog for 15 minutes and retries failed or empty lookups after 60 seconds. Without a valid price, it replays verified cards and skips new cuts. For authenticated or unpriced catalogs, set a manual ratio.
+- **Estimate reuse.** For each session and model, the proxy divides cached tokens by the smaller of the previous and current input counts, caps the result at 1, and gives each new sample 25% weight. It skips the first response, responses without cache counts, and those immediately after a cut. It tracks recent output size as well. The process keeps up to 256 entries and starts over after 30 minutes of inactivity.
+- **Decide when to cut.** The first two completed requests establish a baseline. When cached input costs less than 10% of ordinary input and reuse exceeds 75%, the proxy waits through seven requests. The payback window grows to at most 24 requests. The proxy proceeds only if expected savings cover cache misses, rewriting, recall, and extra output including reasoning.
+- **Inspect decisions.** The `x-live-compact-adaptive` response header reports `unpriced`, `warming`, or `active`. Active means the proxy can evaluate cuts.
+- **Override defaults.** Set `--cache-read-ratio` for manual pricing. Use `--no-adaptive`, `LIVE_COMPACT_ADAPTIVE=false`, or the proxy's `adaptive` setting to disable adaptive decisions. Local inference, other protocols, direct SDK calls, and the native Magpie plugin do not fetch prices automatically.
+
+In the [360-request Vue and D3 comparison](docs/ADAPTIVE_AB.md), both groups reproduced 23 of 24 lines exactly in long sessions. Adaptive mode cost 36.16% less at gateway list prices. Repricing the control group's three largest misses as cache hits reduced the estimated savings to 16.54%. Neither group compacted the short sessions, and both scored 12/12. Results depend on the workload.
+
+In automatic mode, the proxy treats aliases such as `namespace/model` as cloud models. Set `LIVE_COMPACT_ENGINE=local` if your local model uses this naming scheme. Price lookup and forwarding use the full ID. The model field in `doctor`, cut logs, and backup metadata shows only the last segment.
+
+## Set cost parameters manually
+
+This example assumes cached input costs 2% of ordinary input. The flags only control local compaction. Adjust the numbers for your selected model.
+
+```bash
+node dist/cli.js run codex --cache-read-ratio 0.02 --cache-payback-requests 6
+```
+
+The same options work with `start`.
+
+| CLI flag | Environment variable | Proxy or Magpie option |
+|---|---|---|
+| `--cache-read-ratio` | `LIVE_COMPACT_CACHE_READ_RATIO` | `cacheReadRatio` |
+| `--cache-payback-requests` | `LIVE_COMPACT_CACHE_PAYBACK_REQUESTS` | `cachePaybackRequests` |
+
+The ratio ranges from 0 to 1. The default payback window is six requests, including the current one. With adaptive mode off and no ratio set, the engine uses length thresholds.
+
+Let **S** be the estimated tokens saved by replacing the original text with a card, **W** the reusable tokens from the cut through the end of the previous request, **r** the price ratio, and **N** the payback window. The first cut must satisfy this condition.
+
+```text
+S × (1 + (N − 1) × r) > W × (1 − r)
+```
+
+Later cuts in the same request fall within the invalidated suffix, so the engine charges that cost once. It can still replay existing cards. After a restart or when it cannot verify the prefix, it assumes the whole suffix may be cached.
+
+The formula covers input costs. Automatic recall adds the reserves described below. Cache writes are not priced separately. The `x-live-compact-cache-decision` header reports `allow` or `defer` when a decision is made.
+
+For short sessions with inexpensive cache reads, leaving compaction off can cost less. In a [three-way Codex comparison](docs/CODEX_AB.md), cost-aware compaction cost 11.3% less than length-based compaction and 14.4% more than leaving compaction off. With cost-aware compaction, the model retrieved and reproduced 11 of 12 previously unmentioned source lines.
+
+## Automatic recall in Codex
+
+When Codex resends the full history, the proxy searches verified tool output that compaction would replace. It inserts matching lines as a separate evidence block immediately before the relevant question, then replays that placement on subsequent requests. It searches only this session's tool text and leaves other sessions, hidden reasoning, and the working tree alone.
+
+This manual example uses the settings from the [long-session experiment](docs/LONG_AB.md). Adjust the price ratios for your model.
+
+```bash
+node dist/cli.js run codex --auto-recall --no-mcp \
+  --cache-read-ratio 0.02 --cache-payback-requests 18 \
+  --output-price-ratio 4 --recall-output-tokens 256
+```
+
+Automatic recall requires full-history Responses requests. Adaptive mode enables it by default. With manual pricing, opt in with `--auto-recall`. Omit `--no-mcp` to keep the recall tool available. Model-initiated tool calls can add requests.
+
+- **Ask about identifiers.** Matching is case-sensitive. Use a name such as `parseTokens` or `MAX_RETRIES`. Put short words in backticks, as in “How was `queue` initialized?” Recall prefers definitions and returns up to two locations per identifier. Adaptive mode preserves nearby lines and indentation where possible. A question with no matches gets no extra text.
+- **Know the limits.** Each question can add up to 512 estimated tokens. Each cut allows up to a quarter of its net savings for recall, capped at 1,024 tokens. A request can include up to 4,096 recalled tokens including replays. The search scans the first million characters of tool text and skips lines longer than 320 characters. Large files, ambiguous names, and purely semantic questions can miss relevant details.
+- **Account for cost.** The engine reserves room for recalled input, later cache reads, and extra output including reasoning. Manual mode defaults to 256 extra output tokens at four times the ordinary input price. Adaptive mode uses recent output to reserve 128–1,024 tokens at catalog prices. If the MCP recall tool is available, it also budgets for one cached prefix read. These estimates do not limit generation. Use upstream usage for actual costs and count recalled input and reasoning only once.
+
+| Environment variable | Proxy setting |
+|---|---|
+| `LIVE_COMPACT_AUTO_RECALL` | `autoRecall` |
+| `LIVE_COMPACT_OUTPUT_PRICE_RATIO` | `outputPriceRatio` |
+| `LIVE_COMPACT_RECALL_OUTPUT_TOKENS` | `recallOutputTokens` |
+
+The `x-live-compact-auto-recall-tokens` response header estimates recalled tokens in the current request, including replays. See the [per-request data](docs/codex-long.csv).
+
+## Project layout
+
+| Path | Purpose |
+|---|---|
+| `src/core/types.ts`, `config.ts` | Shared message, ledger, and statistics types. Explicit settings override environment variables, which override defaults. |
+| `src/core/tokens.ts`, `plan.ts` | Token estimates, fingerprints, engine selection, cut planning, failure diagnostics, and deterministic excerpts |
+| `src/core/cost.ts`, `auto-recall.ts` | Cost estimates, adaptive decisions, and identifier lookup |
+| `src/core/shadow.ts`, `engine.ts` | Private atomic backups, SHA-256 verification, rotation, replay, and usage tracking |
+| `src/protocols/` | Messages, Responses, Chat Completions, and Gemini adapters |
+| `src/adapters/` | Magpie request and response hooks and the AGY `PostToolUse` hook |
+| `src/proxy/` | HTTP and SSE reverse proxy, request decompression, usage tracking, and price lookup |
+| `src/mcp/server.ts` | Stdio server for `live_compact_recall`, `live_compact_status`, and `live_compact_list` |
+| `src/ops/`, `src/cli.ts` | Client setup, services, installation, and the CLI |
+| `agy-plugin/` | Antigravity plugin manifests |
+
+## Build and test
+
+```bash
+npm install
+npm run typecheck
+npm run build
+npm test
+npm run test:installer
+```
+
+## Other ways to integrate
+
+### Temporary proxy from a checkout
+
+After building, choose one of the following commands.
+
+```bash
+node dist/cli.js run codex
+node dist/cli.js run claude
+node dist/cli.js run agy
+```
+
+The proxy listens on a random loopback port and exits with the client. Client configuration stays unchanged. Statistics and backups remain local. Codex and Claude try to attach MCP for this run. The AGY wrapper requires a CLI that supports a custom Gemini gateway. For Google sign-in, use the AGY plugin below.
+
+### Global CLI and persistent setup
+
+Install with `npm install -g live-compact@latest`. In a checkout, `npm run install:global` builds and copies the package to the global npm directory. You can also run `npm pack` on a build machine, transfer the archive, and install it with `npm install -g --ignore-scripts ./live-compact-1.0.1.tgz`.
+
+Use the following commands as an alternative to `init`.
+
+```bash
+live-compact setup codex       # Preview the changes
+live-compact enable codex      # Enable login startup through launchd or systemd --user
+live-compact service status
+live-compact disable codex     # Undo the integration before uninstalling the CLI
+```
+
+Specify multiple targets with `codex claude`, or use `live-compact enable agy` to install the AGY plugin. With no targets, the CLI looks for existing client configurations. If none are found, `enable` asks you to specify a client. A one-off trial only needs `run`.
+
+### Native Magpie plugin
+
+Run this from the repository root to use an existing Magpie gateway without an extra port.
+
+```bash
+magpie plugin add "$PWD"
+# Optional example limiting compaction to Codex
+magpie plugin options live-compact '{"agents":["codex"],"minTokens":20000,"keepRounds":3,"engine":"auto"}'
+```
+
+Check the environment and review usage with the CLI.
+
+```bash
+live-compact doctor
+live-compact stats
+```
+
+## Benchmarks
+
+The [historical Codex comparison and offline tests](docs/BENCHMARK.md) measure answer accuracy, text visible in the forwarded request, and backup retrieval separately. In the historical trial both groups answered all six questions correctly. Compaction reduced total input by 30.7% and increased uncached input by 49,778 tokens.
+
+Run `npm run bench -- 1` to repeat the offline test with seed 1. Change the seed to try a different sample. This test needs no model or API key.
+
+The linked reports are in Chinese and include CSV data for the online comparisons. Those experiments make paid requests. Set `LIVE_COMPACT_BENCH_MODEL` to the exact gateway catalog ID before running them. The scripts check the recorded price assumptions before sending inference requests. Keep raw sessions and gateway logs private.

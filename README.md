@@ -1,5 +1,7 @@
 # live-compact
 
+简体中文 | [English](README.en.md)
+
 受 [Tranquillitatis-Lab/dsh-live-compact](https://github.com/Tranquillitatis-Lab/dsh-live-compact) 启发的多端**边做边压（Live Compact）**引擎，同时支持 **Magpie 原生网关钩子集成** 与 **零依赖独立代理运行**，覆盖：
 
 - **Codex CLI** & **Codex Desktop**（OpenAI Responses API：`/v1/responses`、`/backend-api/codex/responses`）
