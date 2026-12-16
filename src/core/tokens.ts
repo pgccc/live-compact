@@ -72,7 +72,9 @@ export function isLocalHost(host: string): boolean {
   if (!host) return false;
   const h = host.toLowerCase().replace(/^\[|\]$/g, "");
   if (h === "localhost" || h.endsWith(".local") || h.endsWith(".localhost")) return true;
-  if (h === "::1" || h.startsWith("fe80:") || h.startsWith("fc") || h.startsWith("fd")) return true;
+  // IPv6 unique-local (fc00::/7) and link-local (fe80::/10) only; a public
+  // hostname such as fc.example.com must not match on its first label.
+  if (h === "::1" || /^(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):/.test(h)) return true;
   const ipv4 = h.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
   if (ipv4) {
     const a = Number(ipv4[1]);
