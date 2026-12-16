@@ -291,8 +291,8 @@ export const responsesAdapter: ProtocolAdapter = {
     const input = typeof usage.input_tokens === "number" ? usage.input_tokens : 0;
     const output = typeof usage.output_tokens === "number" ? usage.output_tokens : 0;
     const details = usage.input_tokens_details as Record<string, unknown> | undefined;
-    const cached = typeof details?.cached_tokens === "number" ? details.cached_tokens : 0;
-    if (input === 0 && output === 0 && cached === 0) return null;
+    const cached = typeof details?.cached_tokens === "number" ? details.cached_tokens : undefined;
+    if (input === 0 && output === 0 && !cached) return null;
     return {
       inputTokens: input,
       outputTokens: output,

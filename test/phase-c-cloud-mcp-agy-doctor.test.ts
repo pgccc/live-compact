@@ -45,6 +45,8 @@ it("chooses cloud mode for cloud model IDs behind a local gateway", () => {
   ]) {
     assert.equal(resolveEngineMode("auto", magpieUrl, model), "cloud", model);
   }
+  assert.equal(resolveEngineMode("auto", ollamaUrl, "team/custom:7b"), "local");
+  assert.equal(resolveEngineMode("local", ollamaUrl, "team/custom"), "local");
   assert.equal(resolveEngineMode("auto", ollamaUrl, "llama3:8b"), "local");
   assert.equal(resolveEngineMode("auto", ollamaUrl, "qwen2.5-coder:7b"), "local");
   assert.equal(resolveEngineMode("auto", "https://example.test", "qwen2.5-coder:7b"), "cloud");
@@ -201,8 +203,12 @@ it("reports doctor JSON and leaves shadow and client files untouched", (t) => {
     execFileSync(process.execPath, [cli, ...args], { env: cliEnv, encoding: "utf8", timeout: 5000 });
 
   assert.match(run(["--help"]), /doctor \[--json\]/);
-  const output = run(["doctor", "--json"]);
+  const args = ["doctor", "--model", "private-route/example"];
+  const output = run([...args, "--json"]);
   const report = JSON.parse(output);
+  assert.equal(report.magpie.model, "example");
+  assert.doesNotMatch(output, /private-route/);
+  assert.doesNotMatch(run(args), /private-route/);
   assert.deepEqual(report.node, {
     version: process.version,
     zstdDecompressSync: typeof zlib.zstdDecompressSync === "function",

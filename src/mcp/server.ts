@@ -14,6 +14,7 @@
  * - live_compact_list(limit?)
  */
 
+import { VERSION, SINGLE_FILE } from "../version.js";
 import { realpathSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -111,7 +112,7 @@ export function handleMcpRequest(req: JsonRpcRequest, store: ShadowStore): strin
     return formatJsonRpcResult(id, {
       protocolVersion: "2024-11-05",
       capabilities: { tools: {} },
-      serverInfo: { name: "live-compact-mcp", version: "0.1.0" },
+      serverInfo: { name: "live-compact-mcp", version: VERSION },
     });
   }
 
@@ -225,6 +226,6 @@ function isDirectEntry(): boolean {
   }
 }
 
-if (isDirectEntry()) {
+if (!SINGLE_FILE && isDirectEntry()) {
   startMcpStdioServer();
 }

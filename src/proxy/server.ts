@@ -10,10 +10,13 @@
  * - Health & Stats:      /_live_compact/health, /_live_compact/stats
  */
 
+import { VERSION } from "../version.js";
 import { once } from "node:events";
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { brotliDecompressSync, gunzipSync, inflateSync, zstdDecompressSync } from "node:zlib";
 import type { PartialConfigInput } from "../core/config.js";
+import { GatewayPrices } from "./prices.js";
+import { resolveEngineMode } from "../core/tokens.js";
 import { LiveCompactEngine } from "../core/engine.js";
 import type { CompactOutcome, ProtocolKind, UsageObservation } from "../core/types.js";
 import { isSelfProxyUrl, redactUrlForDisplay } from "../ops/clients.js";
@@ -198,10 +201,17 @@ function createSseUsageAccumulator(protocol: ProtocolKind) {
   let outputTokens = 0;
   let cacheReadTokens = 0;
   let cacheWriteTokens = 0;
+  let sawFinalUsage = false;
+  let cacheReported = false;
 
   const readLine = (line: string) => {
-    const usage = adapter.extractUsage(parseSseUsageData(line));
+    const event = parseSseUsageData(line);
+    const usage = adapter.extractUsage(event);
     if (!usage) return;
+    if (protocol === "responses" && (event as { type?: string })?.type === "response.completed") {
+      sawFinalUsage = true;
+    }
+    if (usage.cacheReadTokens !== undefined) cacheReported = true;
     const cacheRead = usage.cacheReadTokens ?? 0;
     const cacheWrite = usage.cacheWriteTokens ?? 0;
     // Anthropic normalizes input as uncached input plus both cache counters.
@@ -215,6 +225,7 @@ function createSseUsageAccumulator(protocol: ProtocolKind) {
   };
 
   return {
+    get hasFinalUsage() { return sawFinalUsage; },
     push(chunk: Uint8Array) {
       const lines = (lineBuf + decoder.decode(chunk, { stream: true })).split("\n");
       lineBuf = lines.pop() ?? "";
@@ -228,7 +239,7 @@ function createSseUsageAccumulator(protocol: ProtocolKind) {
         protocol,
         inputTokens: inputTokens + (inputIncludesCache ? cacheReadTokens + cacheWriteTokens : 0),
         outputTokens,
-        cacheReadTokens,
+        cacheReadTokens: cacheReported ? cacheReadTokens : undefined,
         cacheWriteTokens,
       };
     },
@@ -242,6 +253,11 @@ function compactHeaders(outcome?: CompactOutcome): Record<string, string> {
     : skippedReason ? `skipped:${skippedReason}` : "passthrough";
   return {
     "x-live-compact-status": status,
+    ...(outcome?.adaptive ? {"x-live-compact-adaptive": outcome.adaptive.status} : {}),
+    ...(outcome?.cacheDecision ? {
+      "x-live-compact-cache-decision": outcome.cacheDecision.deferred ? "defer" : "allow",
+    } : {}),
+    "x-live-compact-auto-recall-tokens": String(outcome?.autoRecallTokens ?? 0),
     "x-live-compact-saved": String(Math.trunc(savedTokens)),
     "x-live-compact-cuts": `${newCuts}/${replayedCuts}`,
   };
@@ -256,6 +272,7 @@ export function createLiveCompactProxy(options: ProxyServerOptions = {}): {
   const host = options.host || "127.0.0.1";
   const port = options.port ?? 3426;
   const engine = new LiveCompactEngine(options.compactOptions);
+  const prices = new GatewayPrices();
   let boundPort = port;
 
   const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
@@ -268,7 +285,7 @@ export function createLiveCompactProxy(options: ProxyServerOptions = {}): {
         JSON.stringify({
           ok: true,
           service: "live-compact-proxy",
-          version: "0.1.0",
+          version: VERSION,
           enabled: engine.config.enabled,
           minTokens: engine.config.minTokens,
           keepRounds: engine.config.keepRounds,
@@ -323,7 +340,12 @@ export function createLiveCompactProxy(options: ProxyServerOptions = {}): {
             const decoded = decodeBody(bodyBuf, req.headers["content-encoding"]);
             const parsed = JSON.parse(decoded.toString("utf8")) as Record<string, unknown>;
             if (typeof parsed.model === "string") model = parsed.model;
+            const discover = protocol === "responses" && model && engine.config.enabled &&
+              engine.config.adaptive && engine.config.cacheReadRatio === undefined &&
+              Array.isArray(parsed.input) && !parsed.previous_response_id &&
+              resolveEngineMode(engine.config.engine, targetUrl, model) === "cloud";
             const result = engine.processRequest(parsed, {
+              prices: discover ? await prices.lookup(targetUrl, model!) : undefined,
               protocol,
               sessionHint: inferSessionHint(req, parsed),
               agent,
@@ -392,30 +414,32 @@ export function createLiveCompactProxy(options: ProxyServerOptions = {}): {
               completed = true;
               break;
             }
-            const ok = res.write(Buffer.from(value));
             usage?.push(value);
+            const ok = res.write(Buffer.from(value));
             if (!ok && !ac.signal.aborted) {
-              await once(res, "drain");
+              await once(res, "drain", { signal: ac.signal });
             }
           }
         } finally {
+          // Codex may close after response.completed, before the upstream EOF.
+          // Count a parsed terminal event once, never a partial usage update.
+          if (completed || usage?.hasFinalUsage) {
+            const observation = usage?.finish({ sessionKey, agent, model });
+            if (observation && upstreamResp.ok) engine.recordUsage(observation, Boolean(outcome?.newCuts));
+          }
           if (!completed) {
             await reader.cancel().catch(() => {});
           }
-        }
-        if (completed) {
-          const observation = usage?.finish({ sessionKey, agent, model });
-          if (observation) engine.store.recordUsage(observation);
         }
         if (!res.writableEnded) res.end();
       } else {
         const ab = await upstreamResp.arrayBuffer();
         const outBuf = Buffer.from(ab);
         if (!res.writableEnded) res.end(outBuf);
-        if (protocol && respContentType.includes("application/json")) {
+        if (upstreamResp.ok && protocol && respContentType.includes("application/json")) {
           try {
             const parsedReply = JSON.parse(outBuf.toString("utf8"));
-            engine.observeResponse(protocol, parsedReply, { sessionKey, agent, model });
+            engine.observeResponse(protocol, parsedReply, { sessionKey, agent, model }, Boolean(outcome?.newCuts));
           } catch {}
         }
       }

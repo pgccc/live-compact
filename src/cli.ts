@@ -14,7 +14,7 @@
  *   live-compact setup
  */
 
-import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,6 +22,8 @@ import * as zlib from "node:zlib";
 import { runAgyHookFromStdin } from "./adapters/agy-hook.js";
 import { resolveConfig } from "./core/config.js";
 import { ShadowStore } from "./core/shadow.js";
+import { modelLabel } from "./core/tokens.js";
+import { parseCatalog } from "./proxy/prices.js";
 import { startMcpStdioServer } from "./mcp/server.js";
 import {
   disableClient,
@@ -32,6 +34,8 @@ import {
   writeProxyConfig,
   type ManagedClient,
 } from "./ops/clients.js";
+import { SINGLE_FILE, VERSION } from "./version.js";
+import { runtimeNode, setupCodex } from "./ops/installer.js";
 import { runWrappedClient } from "./ops/runner.js";
 import {
   getServiceStatus,
@@ -44,12 +48,14 @@ import {
   waitForLiveCompactHealth,
 } from "./ops/service.js";
 
-const ALL_CLIENTS: ManagedClient[] = ["codex", "claude", "agy"];
 const BOOLEAN_FLAGS = new Set([
   "dry-run",
+  "uninstall",
   "no-service",
   "keep-service",
   "no-mcp",
+  "auto-recall",
+  "no-adaptive",
   "json",
   "help",
 ]);
@@ -97,13 +103,13 @@ function packageRoot(): string {
 }
 
 function parseClientTargets(positional: string[], homeDir = homedir()): ManagedClient[] {
-  if (positional.length === 0 || positional.includes("all")) {
+  if (positional.length === 0 || (positional.length === 1 && positional[0] === "all")) {
     // Auto-detect installed clients when "all" or omitted
     const detected: ManagedClient[] = [];
     if (existsSync(join(homeDir, ".codex"))) detected.push("codex");
     if (existsSync(join(homeDir, ".claude"))) detected.push("claude");
     if (existsSync(join(homeDir, ".gemini", "antigravity"))) detected.push("agy");
-    return detected.length > 0 ? detected : ALL_CLIENTS;
+    return detected;
   }
   const out: ManagedClient[] = [];
   for (const raw of positional) {
@@ -122,6 +128,9 @@ function printHelp(): void {
   process.stdout.write(`live-compact — Prefix-cache-preserving Live Compact for Codex, Claude, AGY & Magpie
 
 Quick Start (No Magpie required):
+  live-compact init [--dry-run]                   Install persistent Codex integration for this user
+  live-compact status                             Check auto-start and health
+  live-compact uninstall [--dry-run]              Remove the Codex integration created by init
   live-compact run <claude|codex|agy> [args...]   Zero-config wrapper (ephemeral proxy, zero config edits)
   live-compact enable [all|codex|claude|agy]      Install auto-start daemon + safe snapshot-backed client setup
   live-compact disable [all|codex|claude|agy]     Stop daemon + restore original client configs byte-for-byte
@@ -135,9 +144,9 @@ All Commands:
   live-compact mcp                                Run MCP stdio server (recall, status & backup list)
   live-compact agy-hook                           Run Antigravity PostToolUse ingress hook (stdin/stdout JSON)
   live-compact stats [--json]                     Show compaction & prompt-cache statistics
-  live-compact doctor [--json]                    Check runtime, shadow storage, Magpie & client config paths
+  live-compact doctor [--json] [--model ID]       Check runtime, storage, Magpie prices & client paths
   live-compact recall <ref_id>                    Inspect backed-up original text from terminal
-  live-compact setup                              Print copy-paste integration commands
+  live-compact setup [targets...]                 Preview detected clients and print integration commands
 
 Proxy options (for \`start\`):
   --config <path>                     Load proxy settings JSON (default used by background service)
@@ -150,8 +159,24 @@ Proxy options (for \`start\`):
   --agents <csv>                      Compact only these agents (empty: all agents)
   --min-tokens <num>                  Minimum context tokens to start cutting (default: 20000)
   --keep-rounds <num>                 Recent completed tool rounds kept verbatim (default: 3)
+  --no-adaptive                       Disable automatic Responses pricing and cache feedback
+  --auto-recall                       Insert matching historical tool evidence on Responses turns
+  --output-price-ratio <number>       Output / uncached input price (default: 4)
+  --recall-output-tokens <number>     Reserve output including reasoning per cut (default: 256)
+  --cache-read-ratio <0..1>           Gate cloud cuts on cached / uncached input price (also for run)
+  --cache-payback-requests <num>      Payback window including current request (default: 6)
   --engine <auto|cloud|local>         Cut policy mode (default: auto)
 `);
+}
+
+function validCostFlag(flag: string, raw: unknown): boolean {
+  const n = Number(raw);
+  const ratio = flag === "--cache-read-ratio";
+  if (typeof raw === "string" && raw.trim() &&
+      (ratio ? n >= 0 && n <= 1 : Number.isSafeInteger(n) && n >= 1)) return true;
+  process.stderr.write(`Expected ${flag} to be ${ratio ? "between 0 and 1" : "a positive integer"}.\n`);
+  process.exitCode = 1;
+  return false;
 }
 
 async function cmdRun(rest: string[]): Promise<void> {
@@ -171,6 +196,12 @@ async function cmdRun(rest: string[]): Promise<void> {
   let upstreamOverride: string | undefined;
   let minTokens: number | undefined;
   let keepRounds: number | undefined;
+  let adaptive: boolean | undefined;
+  let autoRecall: boolean | undefined;
+  let outputPriceRatio: string | undefined;
+  let recallOutputTokens: string | undefined;
+  let cacheReadRatio: number | undefined;
+  let cachePaybackRequests: number | undefined;
   let engine: string | undefined;
   const clientArgs: string[] = [];
 
@@ -188,6 +219,19 @@ async function cmdRun(rest: string[]): Promise<void> {
       minTokens = Number(rest[++i]);
     } else if (tok === "--keep-rounds" && rest[i + 1]) {
       keepRounds = Number(rest[++i]);
+    } else if (tok === "--no-adaptive") {
+      adaptive = false;
+    } else if (tok === "--auto-recall") {
+      autoRecall = true;
+    } else if (tok === "--output-price-ratio" || tok === "--recall-output-tokens") {
+      const raw = rest[++i] ?? "";
+      if (tok === "--output-price-ratio") outputPriceRatio = raw;
+      else recallOutputTokens = raw;
+    } else if (tok === "--cache-read-ratio" || tok === "--cache-payback-requests") {
+      const raw = rest[++i];
+      if (!validCostFlag(tok, raw)) return;
+      if (tok === "--cache-read-ratio") cacheReadRatio = Number(raw);
+      else cachePaybackRequests = Number(raw);
     } else if (tok === "--engine" && rest[i + 1]) {
       engine = rest[++i];
     } else {
@@ -204,7 +248,7 @@ async function cmdRun(rest: string[]): Promise<void> {
       cliEntryPath: cliEntryPath(),
       noMcp,
       upstreamOverride,
-      compactOptions: { minTokens, keepRounds, engine },
+      compactOptions: { minTokens, keepRounds, engine, adaptive, cacheReadRatio, cachePaybackRequests, autoRecall, outputPriceRatio, recallOutputTokens },
     });
     process.exit(code);
   } catch (error) {
@@ -218,7 +262,13 @@ async function cmdEnable(positional: string[], flags: Record<string, string | bo
   const dryRun = Boolean(flags["dry-run"]);
   const noService = Boolean(flags["no-service"]);
   const cfg = resolveConfig();
-  const paths = resolveClientPaths({ shadowDir: cfg.shadowDir, cliEntryPath: cliEntryPath() });
+  const paths = resolveClientPaths({ shadowDir: cfg.shadowDir, cliEntryPath: cliEntryPath(), nodePath: runtimeNode() });
+  const targets = parseClientTargets(positional, paths.homeDir);
+  if (!targets.length) {
+    process.stderr.write("No client configuration directories detected. Specify a client, e.g. live-compact enable codex --dry-run\n");
+    process.exitCode = 1;
+    return;
+  }
   const acquireEnableLock = (lockPath: string): (() => void) => {
     mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
     const tryLock = (): number => openSync(lockPath, "wx", 0o600);
@@ -297,7 +347,6 @@ async function cmdEnable(positional: string[], flags: Record<string, string | bo
     const existingProxyCfg = readProxyConfig(paths.proxyConfigPath);
     const host = typeof flags.host === "string" ? flags.host : existingProxyCfg.host || "127.0.0.1";
     const port = typeof flags.port === "string" ? Number(flags.port) : existingProxyCfg.port || 3426;
-    const targets = parseClientTargets(positional, paths.homeDir);
 
     const clientFileSnaps: Array<{ path: string; existed: boolean; bytes: Buffer | null; mode: number; skip: boolean }> = [];
     let agyDirExistedBefore = false;
@@ -330,7 +379,7 @@ async function cmdEnable(positional: string[], flags: Record<string, string | bo
       }
     }
 
-    const svcPaths = resolveServicePaths({ shadowDir: cfg.shadowDir, cliEntryPath: cliEntryPath() });
+    const svcPaths = resolveServicePaths({ shadowDir: cfg.shadowDir, cliEntryPath: cliEntryPath(), nodePath: runtimeNode() });
     let serviceSnap: ServiceSnapshot | null = null;
     let serviceMutated = false;
 
@@ -422,10 +471,10 @@ async function cmdEnable(positional: string[], flags: Record<string, string | bo
         svcMsg = error instanceof Error ? error.message : String(error);
       }
       process.stdout.write(`[${svcOk ? "ok" : "err"}] service: ${svcMsg}\n`);
-      if (!svcOk && !dryRun) {
-        rollbackAll();
-        releaseLock();
-        process.exit(1);
+      if (!svcOk) {
+        if (!dryRun) rollbackAll();
+        process.exitCode = 1;
+        return;
       }
     }
   } finally {
@@ -437,28 +486,35 @@ async function cmdDisable(positional: string[], flags: Record<string, string | b
   const dryRun = Boolean(flags["dry-run"]);
   const keepService = Boolean(flags["keep-service"]);
   const cfg = resolveConfig();
-  const paths = resolveClientPaths({ shadowDir: cfg.shadowDir, cliEntryPath: cliEntryPath() });
+  const paths = resolveClientPaths({ shadowDir: cfg.shadowDir, cliEntryPath: cliEntryPath(), nodePath: runtimeNode() });
 
   const targets: ManagedClient[] =
-    positional.length === 0 || positional.includes("all")
+    positional.length === 0 || (positional.length === 1 && positional[0] === "all")
       ? listEnabledClients(paths)
       : parseClientTargets(positional, paths.homeDir);
 
+  let failed = false;
   if (targets.length === 0) {
     process.stdout.write("No clients are currently enabled via live-compact.\n");
   } else {
     for (const client of targets) {
       const res = disableClient(client, paths, { dryRun });
+      if (!res.ok) failed = true;
       process.stdout.write(`[${res.ok ? "ok" : "err"}] ${res.client}: ${res.message}\n`);
     }
   }
 
+  if (failed) {
+    process.exitCode = 1;
+    return;
+  }
   const remainingProxyClients = listEnabledClients(paths).filter(
     (c) => c === "claude" || c === "codex",
   );
   if (!keepService && (remainingProxyClients.length === 0 || positional.length === 0 || positional.includes("all"))) {
-    const svcPaths = resolveServicePaths({ shadowDir: cfg.shadowDir, cliEntryPath: cliEntryPath() });
+    const svcPaths = resolveServicePaths({ shadowDir: cfg.shadowDir, cliEntryPath: cliEntryPath(), nodePath: runtimeNode() });
     const svcRes = uninstallService(svcPaths, { dryRun });
+    if (!svcRes.ok) process.exitCode = 1;
     process.stdout.write(`[${svcRes.ok ? "ok" : "warn"}] service: ${svcRes.message}\n`);
   }
 }
@@ -468,7 +524,7 @@ async function cmdService(positional: string[], flags: Record<string, string | b
   const dryRun = Boolean(flags["dry-run"]);
   const port = typeof flags.port === "string" ? Number(flags.port) : undefined;
   const cfg = resolveConfig();
-  const svcPaths = resolveServicePaths({ shadowDir: cfg.shadowDir, cliEntryPath: cliEntryPath() });
+  const svcPaths = resolveServicePaths({ shadowDir: cfg.shadowDir, cliEntryPath: cliEntryPath(), nodePath: runtimeNode() });
 
   if (!action || action === "status") {
     const status = await getServiceStatus(svcPaths, port);
@@ -508,6 +564,9 @@ async function cmdService(positional: string[], flags: Record<string, string | b
 }
 
 async function cmdStart(flags: Record<string, string | boolean>): Promise<void> {
+  for (const key of ["cache-read-ratio", "cache-payback-requests"]) {
+    if (flags[key] !== undefined && !validCostFlag("--" + key, flags[key])) return;
+  }
   const { createLiveCompactProxy } = await import("./proxy/server.js");
   const fileCfg =
     typeof flags.config === "string" ? readProxyConfig(resolve(flags.config)) : undefined;
@@ -559,6 +618,12 @@ async function cmdStart(flags: Record<string, string | boolean>): Promise<void> 
           ? Number(flags["keep-rounds"])
           : fileCfg?.keepRounds,
       engine: typeof flags.engine === "string" ? flags.engine : fileCfg?.engine,
+      adaptive: flags["no-adaptive"] ? false : fileCfg?.adaptive,
+      autoRecall: flags["auto-recall"] ?? fileCfg?.autoRecall,
+      outputPriceRatio: flags["output-price-ratio"] ?? fileCfg?.outputPriceRatio,
+      recallOutputTokens: flags["recall-output-tokens"] ?? fileCfg?.recallOutputTokens,
+      cacheReadRatio: flags["cache-read-ratio"] ?? fileCfg?.cacheReadRatio,
+      cachePaybackRequests: flags["cache-payback-requests"] ?? fileCfg?.cachePaybackRequests,
     },
   });
 
@@ -609,14 +674,24 @@ async function cmdDoctor(flags: Record<string, string | boolean>): Promise<void>
 
   const url = "http://127.0.0.1:3425/v1/models";
   let httpStatus: number | null = null;
+  const model = typeof flags.model === "string" ? flags.model : undefined;
+  let pricedModels = 0;
+  let ratios: { cacheReadRatio: number; outputPriceRatio: number } | undefined;
   try {
     const response = await fetch(url, { signal: AbortSignal.timeout(500), redirect: "manual" });
     httpStatus = response.status;
-    await response.body?.cancel();
+    if (response.ok) {
+      const entries = parseCatalog(await response.json());
+      pricedModels = entries.size;
+      const rate = model && entries.get(model);
+      if (rate) ratios = { cacheReadRatio: rate.cached / rate.input, outputPriceRatio: rate.output / rate.input };
+    } else {
+      await response.body?.cancel();
+    }
   } catch {
     // Magpie is optional. Any HTTP response confirms reachability.
   }
-  const magpie = { url, reachable: httpStatus !== null, httpStatus };
+  const magpie = { url, reachable: httpStatus !== null, httpStatus, pricedModels, model: model && modelLabel(model), ratios };
   const node = {
     version: process.version,
     zstdDecompressSync: typeof zlib.zstdDecompressSync === "function",
@@ -640,6 +715,9 @@ async function cmdDoctor(flags: Record<string, string | boolean>): Promise<void>
     `Node ${node.version} (zstdDecompressSync: ${node.zstdDecompressSync ? "available" : "unavailable"})\n` +
       `Shadow directory: ${shadow.path} (${shadowStatus})\n` +
       `Magpie: ${magpie.url} (${magpie.reachable ? `HTTP ${magpie.httpStatus}` : "unreachable"})\n` +
+      `Models with pricing: ${pricedModels}\n` +
+      (model ? `Selected model: ${magpie.model} (${ratios ? "cache/input=" + ratios.cacheReadRatio +
+        ", output/input=" + ratios.outputPriceRatio : "no exact price match"})\n` : "") +
       Object.entries(clients)
         .map(([client, { path, exists }]) => `${client}: ${path} (${exists ? "present" : "missing"})\n`)
         .join(""),
@@ -707,27 +785,33 @@ function cmdRecall(positional: string[], flags: Record<string, string | boolean>
   process.stdout.write(`${res.content || ""}\n`);
 }
 
-function cmdSetup(): void {
-  const root = packageRoot();
-  process.stdout.write(`=== 1. 零配置试用（无 Magpie、不改任何本机配置、退出即清）===
-npx live-compact run claude
-npx live-compact run codex
-npx live-compact run agy
-
-=== 2. 长期常驻模式（覆盖 Codex Desktop / Claude Desktop / AGY App，自动 launchd/systemd）===
-npm install -g ${root}
-live-compact enable           # 自动备份原配置 + 启动后台代理 + 接入已检测客户端
-live-compact disable          # 随时一键无损还原全部本机改动
-
-=== 3. Magpie 原生插件模式（零额外端口）===
-magpie plugin add ${root}
-# 可选仅对 Codex 启用：
-magpie plugin options live-compact '{"agents":["codex"],"minTokens":20000,"keepRounds":3,"engine":"auto"}'
-`);
+async function cmdSetup(positional: string[], flags: Record<string, string | boolean>): Promise<void> {
+  const targets = parseClientTargets(positional);
+  process.stdout.write("接入预览（只读，未修改配置）\n");
+  if (targets.length) {
+    await cmdEnable(targets, { ...flags, "dry-run": true, "no-service": process.platform === "win32" });
+    if (process.exitCode) return;
+  } else {
+    process.stdout.write("未检测到客户端配置目录。可用 live-compact setup codex 指定客户端。\n");
+  }
+  const cli = existsSync(join(packageRoot(), "tsconfig.json")) ? "node dist/cli.js" : "live-compact";
+  for (const client of targets.length ? targets : ["codex", "claude", "agy"]) {
+    process.stdout.write(`\n# ${client} 临时试用\n${cli} run ${client}\n`);
+    if (!targets.length || process.platform === "win32") continue;
+    const port = flags.port ? ` --port ${Number(flags.port)}` : "";
+    process.stdout.write(`# 常驻接入及撤销\n${cli} enable ${client}${port}\n${cli} disable ${client}\n`);
+  }
+  process.stdout.write(`\n# Magpie 插件（可选）\nmagpie plugin add ${JSON.stringify(packageRoot())}\n`);
 }
 
 async function main(): Promise<void> {
-  const [sub, ...rest] = process.argv.slice(2);
+  const args = process.argv.slice(2);
+  if (SINGLE_FILE && (!args.length || args[0] === "--dry-run" || args[0] === "--uninstall")) args.unshift("init");
+  const [sub, ...rest] = args;
+  if (sub === "-V" || sub === "--version") {
+    console.log(VERSION);
+    return;
+  }
 
   if (!sub || sub === "-h" || sub === "--help" || sub === "help") {
     printHelp();
@@ -740,8 +824,45 @@ async function main(): Promise<void> {
   }
 
   const { positional, flags } = parseFlags(rest);
+  if (flags.help || positional.includes("-h")) {
+    printHelp();
+    return;
+  }
+  const options: Record<string, string[]> = {
+    init: ["dry-run","uninstall"],
+    uninstall: ["dry-run"],
+    status: ["json"],
+    setup: ["port", "dry-run"],
+    enable: ["port", "host", "dry-run", "no-service"],
+    disable: ["keep-service", "dry-run"],
+    service: ["port", "dry-run", "json"],
+  };
+  if (Object.hasOwn(options, sub)) {
+    const port = Number(flags.port);
+    if (flags.port !== undefined &&
+        (typeof flags.port !== "string" || !Number.isInteger(port) || port < 1 || port > 65535)) {
+      process.stderr.write("Expected --port to be an integer from 1 to 65535.\n");
+      process.exitCode = 1;
+      return;
+    }
+    for (const [key, value] of Object.entries(flags)) {
+      if (!options[sub]!.includes(key) || (BOOLEAN_FLAGS.has(key) && value !== true)) {
+        process.stderr.write(`Invalid option for ${sub}: --${key}. See live-compact --help.\n`);
+        process.exitCode = 1;
+        return;
+      }
+    }
+  }
 
   switch (sub) {
+    case "init":
+    case "uninstall":
+      if (positional.length) throw Error("Usage: live-compact init [--uninstall] [--dry-run]");
+      await setupCodex(cliEntryPath(), sub === "uninstall" || Boolean(flags.uninstall), Boolean(flags["dry-run"]));
+      break;
+    case "status":
+      await cmdService(["status"],flags);
+      break;
     case "enable":
       await cmdEnable(positional, flags);
       break;
@@ -753,10 +874,6 @@ async function main(): Promise<void> {
       break;
     case "start":
     case "proxy":
-      if (flags.help) {
-        printHelp();
-        break;
-      }
       await cmdStart(flags);
       break;
     case "mcp":
@@ -775,7 +892,7 @@ async function main(): Promise<void> {
       cmdRecall(positional, flags);
       break;
     case "setup":
-      cmdSetup();
+      await cmdSetup(positional, flags);
       break;
     default:
       process.stderr.write(`Unknown command: ${sub}\n`);
@@ -784,4 +901,10 @@ async function main(): Promise<void> {
   }
 }
 
-void main();
+// Importing the single-file artifact must never activate a background service.
+if (!SINGLE_FILE || (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === cliEntryPath())) {
+  void main().catch(error => {
+    process.stderr.write(`live-compact: ${error instanceof Error ? error.message : String(error)}\n`);
+    process.exitCode = 1;
+  });
+}

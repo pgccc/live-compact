@@ -303,3 +303,23 @@ it("recovers from corrupted stats files and keeps valid legacy counters", (t) =>
     codex: { requests: 4, cuts: 1, savedTokens: 50, inputTokens: 80, cacheReadTokens: 0 },
   });
 });
+
+it("records final Responses usage even when the client disconnects before SSE EOF", async (t) => {
+  await withProxy(t, (req, res) => {
+    req.resume();
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write('data: {"type":"response.completed","response":{"usage":{"input_tokens":121,"input_tokens_details":{"cached_tokens":80},"output_tokens":7}}}\n\n');
+    // Leave the upstream open until the proxy cancels the reader.
+  }, async (proxy, origin) => {
+    const store = proxy.engine.store;
+    const response = await post(origin, "/v1/responses", { model: "gpt-test", input: [] });
+    const reader = response.body!.getReader();
+    await reader.read();
+    await reader.cancel();
+    for (let i = 0; i < 100 && !store.readStats().totalInputTokens; i++) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.equal(store.readStats().totalInputTokens, 121);
+    assert.equal(store.readStats().totalCacheReadTokens, 80);
+  });
+});

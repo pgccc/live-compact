@@ -573,3 +573,37 @@ describe("Deploy UX — Codex P1 review regressions", () => {
     assert.match(emptyInlineRes.message, /inline `mcp_servers/i);
   });
 });
+
+describe("CLI onboarding", () => {
+  it("previews only detected clients without writing configs, service files or state", (t) => {
+    const { homeDir, shadowDir } = tempHome(t);
+    const cli = fileURLToPath(new URL("../src/cli.js", import.meta.url));
+    mkdirSync(join(homeDir, ".codex"), { recursive: true });
+    const output = execFileSync(process.execPath, [cli, "setup", "--port", "4444"], {
+      env: { ...process.env, HOME: homeDir, USERPROFILE: homeDir, LIVE_COMPACT_DIR: shadowDir },
+      encoding: "utf8",
+    });
+    assert.match(output, /\[dry-run\] Would route Codex to http:\/\/127\.0\.0\.1:4444/);
+    assert.match(output, /run codex/);
+    assert.doesNotMatch(output, /run claude|run agy/);
+    assert.equal(existsSync(join(homeDir, ".codex", "config.toml")), false);
+    assert.equal(existsSync(shadowDir), false);
+    assert.equal(existsSync(join(homeDir, "Library")), false);
+    assert.equal(existsSync(join(homeDir, ".config")), false);
+  });
+
+  it("does not configure all clients on a fresh machine or write files on invalid flags or help", (t) => {
+    const { homeDir, shadowDir } = tempHome(t);
+    const cli = fileURLToPath(new URL("../src/cli.js", import.meta.url));
+    const run = (...args: string[]) => execFileSync(process.execPath, [cli, "enable", "--no-service", ...args], {
+      env: { ...process.env, HOME: homeDir, USERPROFILE: homeDir, LIVE_COMPACT_DIR: shadowDir },
+      encoding: "utf8", stdio: "pipe",
+    });
+    assert.throws(() => run(), /No client configuration/);
+    assert.throws(() => run("codex", "--port", "0"), /Expected --port/);
+    assert.throws(() => run("codex", "--dryrun"), /Invalid option/);
+    assert.match(run("codex", "--help"), /Quick Start/);
+    assert.equal(existsSync(homeDir), false);
+    assert.equal(existsSync(shadowDir), false);
+  });
+});

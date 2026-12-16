@@ -12,6 +12,11 @@ export const DEFAULT_CONFIG: LiveCompactConfig = {
   stopTokens: 650_000,
   urgentTokens: 48_000,
   maxCutsPerTurn: 3,
+  cachePaybackRequests: 6,
+  autoRecall: false,
+  adaptive: true,
+  outputPriceRatio: 4,
+  recallOutputTokens: 256,
   engine: "auto",
   shadowDir: join(homedir(), ".live-compact"),
   shadowMaxBytes: 256 * 1024 * 1024,
@@ -29,6 +34,24 @@ function parsePositiveInt(value: unknown): number | undefined {
     if (Number.isFinite(n) && n > 0) return Math.floor(n);
   }
   return undefined;
+}
+
+function nonNegative(value: unknown, fallback: number): number {
+  if (value === undefined) return fallback;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0 || typeof value === "boolean" || !String(value).trim()) {
+    throw new RangeError("Expected a nonnegative price ratio or output budget");
+  }
+  return n;
+}
+
+function parseRatio(value: unknown): number | undefined {
+  if (typeof value !== "number" && (typeof value !== "string" || !value.trim())) return undefined;
+  const ratio = Number(value);
+  if (!Number.isFinite(ratio) || ratio < 0 || ratio > 1) {
+    throw new RangeError("cacheReadRatio must be between 0 and 1");
+  }
+  return ratio;
 }
 
 function parseBool(value: unknown): boolean | undefined {
@@ -68,6 +91,12 @@ export interface PartialConfigInput {
   stopTokens?: unknown;
   urgentTokens?: unknown;
   maxCutsPerTurn?: unknown;
+  cacheReadRatio?: unknown;
+  cachePaybackRequests?: unknown;
+  autoRecall?: unknown;
+  adaptive?: unknown;
+  outputPriceRatio?: unknown;
+  recallOutputTokens?: unknown;
   engine?: unknown;
   shadowDir?: unknown;
   shadowMaxBytes?: unknown;
@@ -155,6 +184,15 @@ export function resolveConfig(
           DEFAULT_CONFIG.maxCutsPerTurn,
       ),
     ),
+    adaptive: parseBool(explicit.adaptive) ?? parseBool(env.LIVE_COMPACT_ADAPTIVE) ?? DEFAULT_CONFIG.adaptive,
+    autoRecall: parseBool(explicit.autoRecall) ?? parseBool(env.LIVE_COMPACT_AUTO_RECALL) ?? DEFAULT_CONFIG.autoRecall,
+    outputPriceRatio: nonNegative(explicit.outputPriceRatio ?? env.LIVE_COMPACT_OUTPUT_PRICE_RATIO, DEFAULT_CONFIG.outputPriceRatio),
+    recallOutputTokens: Math.ceil(nonNegative(explicit.recallOutputTokens ?? env.LIVE_COMPACT_RECALL_OUTPUT_TOKENS, DEFAULT_CONFIG.recallOutputTokens)),
+    cacheReadRatio: parseRatio(explicit.cacheReadRatio ?? env.LIVE_COMPACT_CACHE_READ_RATIO),
+    cachePaybackRequests: Math.max(1,
+      parsePositiveInt(explicit.cachePaybackRequests) ??
+      parsePositiveInt(env.LIVE_COMPACT_CACHE_PAYBACK_REQUESTS) ??
+      DEFAULT_CONFIG.cachePaybackRequests),
     engine:
       parseEngine(explicit.engine) ??
       parseEngine(env.LIVE_COMPACT_ENGINE ?? env.SPINE_ENGINE) ??

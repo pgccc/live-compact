@@ -132,6 +132,18 @@ export interface LiveCompactConfig {
   urgentTokens: number;
   /** Maximum new cuts committed in a single request cycle. */
   maxCutsPerTurn: number;
+  /** Discover prices for cloud Responses in the standalone proxy. */
+  adaptive: boolean;
+  /** Explicit price ratio selects the manual policy. */
+  cacheReadRatio?: number;
+  /** Requests including this one over which a new cloud cut should pay back. */
+  cachePaybackRequests: number;
+  /** Locally retrieve previously omitted evidence on later Responses turns. */
+  autoRecall: boolean;
+  /** Output (including reasoning) price relative to ordinary input. */
+  outputPriceRatio: number;
+  /** Forecast extra output per cut, including reasoning. */
+  recallOutputTokens: number;
   /** Engine mode: auto detects cloud vs local from upstream URL. */
   engine: "auto" | EngineMode;
   /** Root directory for shadow backups, ledgers, and stats. */
@@ -142,7 +154,15 @@ export interface LiveCompactConfig {
   agyIngressMinTokens: number;
 }
 
+export interface ModelPrices {
+  input: number;
+  cached: number;
+  output: number;
+}
+
 export interface RequestMeta {
+  /** Omitted for manual policy, null if the gateway has no usable price. */
+  prices?: ModelPrices | null;
   protocol: ProtocolKind;
   sessionHint?: string;
   agent?: string;
@@ -158,7 +178,21 @@ export interface CompactOutcome {
   replayedCuts: number;
   newCuts: number;
   savedTokens: number;
-  /** Estimated tokens strictly after the last replacement, or zero for passthrough. */
+  adaptive?: {
+    status: "unpriced" | "warming" | "active";
+    completed?: number;
+    reuse?: number;
+    readRatio?: number;
+    effectiveRatio?: number;
+    window?: number;
+    outputRatio?: number;
+    extraOutput?: number;
+  };
+  /** Forecast for the first prospective cut only, before any further cuts. */
+  cacheDecision?: { warmTokens: number; expectedSavings: number; recallReserve?: number; deferred: boolean };
+  /** Estimated inserted evidence across this request, including replay. */
+  autoRecallTokens?: number;
+  /** Estimated tokens strictly after the first new replacement, or zero for passthrough. */
   rewriteTokens: number;
   /** Elapsed request processing time in milliseconds, sampled before recording stats. */
   compactMs: number;

@@ -10,11 +10,13 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { autoRecall, recallAllowance } from "./auto-recall.js";
+import { AdaptiveCosts, expectedInputSavings, recallReserve } from "./cost.js";
 import { getProtocolAdapter } from "../protocols/index.js";
 import { resolveConfig, type PartialConfigInput } from "./config.js";
-import { buildCard, formatShadowBackup, selectNextCut } from "./plan.js";
+import { buildCard, formatShadowBackup, isPinnedMessage, selectNextCut } from "./plan.js";
 import { generateRefId, ShadowStore } from "./shadow.js";
-import { fingerprintObject, resolveEngineMode, sha256Hex } from "./tokens.js";
+import { fingerprintObject, modelLabel, resolveEngineMode, sha256Hex } from "./tokens.js";
 import type {
   CanonicalItem,
   CompactOutcome,
@@ -22,6 +24,7 @@ import type {
   LiveCompactConfig,
   ProtocolKind,
   RequestMeta,
+  UsageObservation,
 } from "./types.js";
 
 function computeSpanHash(items: CanonicalItem[], start: number, end: number): string {
@@ -59,9 +62,15 @@ interface WorkingSlice {
 export class LiveCompactEngine {
   readonly config: LiveCompactConfig;
   readonly store: ShadowStore;
+  // Only remember the size and digest of each previously emitted prefix.
+  private readonly costs = new AdaptiveCosts();
+  private readonly adaptiveRecall: boolean;
+  private readonly prefixes = new Map<string, { length: number; hash: string }>();
 
   constructor(options: PartialConfigInput = {}, env: NodeJS.ProcessEnv = process.env) {
     this.config = resolveConfig(options, env);
+    this.adaptiveRecall = options.autoRecall === undefined && env.LIVE_COMPACT_AUTO_RECALL === undefined
+      ? true : this.config.autoRecall;
     this.store = new ShadowStore(this.config.shadowDir, this.config.shadowMaxBytes);
   }
 
@@ -147,7 +156,7 @@ export class LiveCompactEngine {
         let allOriginal = true;
         const fps: string[] = [];
         for (let k = i; k < i + cut.spanLength; k += 1) {
-          if (slices[k]!.replacement) {
+          if (slices[k]!.replacement || isPinnedMessage(slices[k]!.item)) {
             allOriginal = false;
             break;
           }
@@ -214,12 +223,25 @@ export class LiveCompactEngine {
 
     // ── Phase B: Plan & Commit New Cuts (strictly right of latest checkpoint) ──
     const engineMode = resolveEngineMode(this.config.engine, meta.upstreamUrl, meta.model);
+    const taskText = view.items.findLast((item) => item.isGenuineUserBoundary)?.text;
+    const prefixKey = sha256Hex(JSON.stringify([sessionKey, meta.model ?? body.model]));
+    const dynamic = engineMode === "cloud" && meta.protocol === "responses" && this.config.adaptive &&
+      this.config.cacheReadRatio === undefined && meta.prices !== undefined;
+    const forecast = dynamic && meta.prices ? this.costs.forecast(prefixKey, meta.prices) : undefined;
+    const adaptive: CompactOutcome["adaptive"] = !dynamic ? undefined : !forecast
+      ? { status:"unpriced" } : { ...forecast, status:forecast.warming ? "warming" : "active" };
+    const ratio = engineMode === "cloud" ? forecast?.effectiveRatio ?? this.config.cacheReadRatio : undefined;
+    const automatic = meta.protocol === "responses" && (dynamic ? this.adaptiveRecall : this.config.autoRecall);
+    const hasRecallTool = automatic && Array.isArray(body.tools) &&
+      body.tools.some(tool => typeof tool?.name === "string" && tool.name.endsWith("live_compact_recall"));
+    let cacheDecision: CompactOutcome["cacheDecision"];
     let firstNewCutIndex: number | undefined;
     let newCuts = 0;
     let newSavedTokens = 0;
     const inFlightBackups = new Set<string>();
 
     for (let attempt = 0; attempt < this.config.maxCutsPerTurn; attempt += 1) {
+      if (adaptive && adaptive.status !== "active") break;
       const currentItems = slices.map((s) => s.item);
       const currentTotal =
         view.overheadTokens + currentItems.reduce((acc, it) => acc + it.tokens, 0);
@@ -253,6 +275,8 @@ export class LiveCompactEngine {
       const card = buildCard(spanItems, {
         refId,
         pointerOnly: candidate.pointerOnly,
+        taskText,
+        localRecallOnly: automatic && !hasRecallTool,
       });
 
       if (!card.ok || !card.text) {
@@ -266,6 +290,27 @@ export class LiveCompactEngine {
         break;
       }
 
+      // Only the first new cut invalidates a cached suffix. Each additional
+      // cut still has its own retrieval and reasoning allowance.
+      if (ratio !== undefined) {
+        const previous = this.prefixes.get(prefixKey);
+        const samePrefix = previous && previous.length <= currentItems.length &&
+          previous.hash === computeSpanHash(currentItems, 0, previous.length - 1);
+        const warmEnd = samePrefix ? previous.length : currentItems.length;
+        const warmTokens = firstNewCutIndex === undefined
+          ? currentItems.slice(candidate.start, warmEnd).reduce((sum, it) => sum + it.tokens, 0) : 0;
+        const saved = candidate.tokens - cardTokens;
+        const window = forecast?.window ?? this.config.cachePaybackRequests;
+        const reserve = automatic ? recallReserve(
+          recallAllowance(saved), forecast?.extraOutput ?? this.config.recallOutputTokens,
+          forecast?.outputRatio ?? this.config.outputPriceRatio,
+          ratio, window, hasRecallTool ? currentTotal - saved : 0,
+        ) : 0;
+        const expectedSavings = expectedInputSavings(saved, warmTokens, ratio, window) - reserve;
+        cacheDecision ??= { warmTokens, expectedSavings, recallReserve: reserve, deferred: expectedSavings <= 0 };
+        if (expectedSavings <= 0) break;
+      }
+
       // Write and SHA-256 verify shadow backup BEFORE mutating context (fail-closed)
       const shadowBody = formatShadowBackup(spanItems, refId);
       const backup = this.store.writeBackup(
@@ -275,7 +320,7 @@ export class LiveCompactEngine {
         {
           protocol: meta.protocol,
           agent: meta.agent ?? "unknown",
-          model: meta.model ?? "",
+          model: modelLabel(meta.model ?? ""),
           origStart: slices[candidate.start]!.origStart,
           origEnd: slices[candidate.end]!.origEnd,
           originalTokens: candidate.tokens,
@@ -353,7 +398,7 @@ export class LiveCompactEngine {
         sessionKey,
         protocol: meta.protocol,
         agent: meta.agent ?? "unknown",
-        model: meta.model ?? "",
+        model: modelLabel(meta.model ?? ""),
         refId,
         origRange: [origStart, origEnd],
         originalTokens: candidate.tokens,
@@ -379,16 +424,34 @@ export class LiveCompactEngine {
         migratedCacheControl: s.replacement!.migratedCacheControl,
       }));
 
+    const insertions = automatic ? autoRecall(view.items, replacements.map((rep, i) => ({
+      ...rep, saved: ledger.cuts[i]!.savedTokens,
+    })), dynamic) : [];
+    const autoRecallTokens = insertions.reduce((sum, ins) => sum + ins.tokens, 0);
+    // Responses replacements with empty ranges insert before the user message.
+    // The original question, prior checkpoints and tool pairings stay intact.
+    for (const ins of insertions) {
+      replacements.push({start: ins.before, end: ins.before - 1, cardText: ins.text,
+        refId: "", migratedCacheControl: undefined});
+    }
     const totalAfter =
-      view.overheadTokens + slices.reduce((acc, s) => acc + s.item.tokens, 0);
+      autoRecallTokens + view.overheadTokens + slices.reduce((acc, s) => acc + s.item.tokens, 0);
     const totalSavedThisRequest = Math.max(0, totalBefore - totalAfter);
     const modified = replacements.length > 0;
     const outputBody = modified ? adapter.applyCuts(body, view, replacements) : body;
 
+    if (ratio !== undefined) {
+      this.prefixes.delete(prefixKey);
+      if (this.prefixes.size >= 256) this.prefixes.delete(this.prefixes.keys().next().value!);
+      const emitted = slices.map((s) => s.item);
+      this.prefixes.set(prefixKey, { length: emitted.length, hash: computeSpanHash(emitted, 0, emitted.length - 1) });
+    }
+
     // Later cuts are strictly to the right, so the first new checkpoint keeps its index.
     const rewriteTokens = firstNewCutIndex === undefined
       ? 0
-      : slices.slice(firstNewCutIndex + 1).reduce((sum, slice) => sum + slice.item.tokens, 0);
+      : slices.slice(firstNewCutIndex + 1).reduce((sum, slice) => sum + slice.item.tokens, 0)
+        + insertions.reduce((sum, ins) => sum + (ins.before > slices[firstNewCutIndex]!.origEnd ? ins.tokens : 0), 0);
     return finish(
       {
         modified,
@@ -397,19 +460,31 @@ export class LiveCompactEngine {
         replayedCuts,
         newCuts,
         savedTokens: totalSavedThisRequest,
+        cacheDecision,
+        adaptive,
+        autoRecallTokens,
         rewriteTokens,
         totalTokensBefore: totalBefore,
         totalTokensAfter: totalAfter,
         skippedReason: modified
           ? undefined
+          : adaptive && adaptive.status !== "active" ? "adaptive-" + adaptive.status
           : totalBefore < this.config.minTokens
             ? "below-min-tokens"
             : totalBefore >= this.config.stopTokens
               ? "above-stop-line"
-              : "no-eligible-span",
+              : cacheDecision?.deferred ? "cache-cost" : "no-eligible-span",
       },
       newSavedTokens,
     );
+  }
+
+  recordUsage(observation: UsageObservation, newCut = false): void {
+    if (this.config.enabled && observation.protocol === "responses" && observation.sessionKey) {
+      const key = sha256Hex(JSON.stringify([observation.sessionKey, observation.model]));
+      this.costs.observe(key, observation, newCut);
+    }
+    this.store.recordUsage(observation);
   }
 
   /**
@@ -419,16 +494,17 @@ export class LiveCompactEngine {
     protocol: ProtocolKind,
     reply: unknown,
     meta: { sessionKey?: string; agent?: string; model?: string },
+    newCut = false,
   ): void {
     const adapter = getProtocolAdapter(protocol);
     const usage = adapter.extractUsage(reply);
     if (!usage) return;
-    this.store.recordUsage({
+    this.recordUsage({
       sessionKey: meta.sessionKey || "unknown",
       protocol,
       agent: meta.agent,
       model: meta.model,
       ...usage,
-    });
+    }, newCut);
   }
 }

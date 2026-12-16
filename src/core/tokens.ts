@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { EngineMode } from "./types.js";
 
 const CJK_RE = /[\u2E80-\u9FFF\uF900-\uFAFF\uFE30-\uFE4F]/g;
+// Match gateway aliases by shape. Keep ordinary local tags such as org/model:7b local.
 const NAMESPACED_MODEL_RE = /^[\w.-]+\/[^\s:/]+(?::free)?$/i;
 const CLOUD_MODEL_RE = /(?:^|\/)(?:gpt-|o[134]|claude-|gemini-|deepseek|glm-|qwen|kimi|minimax|grok|mistral)/i;
 const OLLAMA_TAG_RE = /^[^:\s]+:[\w.-]+$/;
@@ -83,6 +84,11 @@ export function isLocalHost(host: string): boolean {
     if (a === 100 && b >= 64 && b <= 127) return true;
   }
   return false;
+}
+
+/** Keep routing prefixes out of diagnostics and backup metadata. */
+export function modelLabel(model: string): string {
+  return model.slice(model.lastIndexOf("/") + 1);
 }
 
 /**

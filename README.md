@@ -6,12 +6,99 @@
 - **Claude Code CLI** & **Claude Desktop**（Anthropic Messages API：`/v1/messages`，含 Code / Chat / Cowork）
 - **Antigravity (AGY App / CLI / IDE)**（网关模式走 OpenAI Chat / Gemini API 实现完整滞后回切；1P Google 登录模式走官方 `PostToolUse` Hook 实现入口大输出压缩）
 
-## 核心机制
+## 一条命令接入 Codex
 
-1. **零额外模型调用**：纯本地确定性切点规划与摘要卡片构建，毫秒级完成。
-2. **Prefix Cache 友好（Content-Addressed Prefix Ledger）**：每笔小切绑定前驱锚点与区间指纹，后续轮次逐字节原样重放同一张卡片，新切点严格位于最新卡片右侧，切点前 KV Prefix Cache 保持命中；遇到 Rewind / Fork / 官方 `/compact` 自动失配回退。
-3. **滞后保护与失败不丢诊断**：最近 `3` 个已完成工具轮保留原文；不越过最后一条真实用户消息；工具调用/结果严格配对；失败报错输出若无法完整放进卡片则 fail-closed 保留原段。
-4. **Fail-Closed 私有备份 + 统一 MCP 精确召回**：压缩前原子写入本地备份（POSIX `0700`/`0600` + SHA-256 读回校验 + 256 MiB 轮转），模型需要被省略细节时通过 `live_compact_recall(ref_id, pattern?, start_line?, limit?)` 按需取回。
+需要 Node.js 22.18+ 和已配置的 Codex。macOS 或有 systemd 用户服务的 Linux 上执行一次：
+
+```bash
+npx --yes live-compact@1 init
+```
+
+重新打开 Codex，之后照常用 `codex` 或桌面应用。无需每天启动代理、使用包装命令、手填价格或保留源码目录。安装器仅接入当前用户的 Codex，保留选用的模型、原上游和 RTK 配置，不修改 Claude 或 AGY。
+
+安装器在当前用户目录下保存独立运行文件，备份 Codex 配置，启用本地代理和 MCP，注册登录自启并检查服务是否健康。首次安装默认使用 `127.0.0.1:3426`，占用时自动选择可用端口。请求会经本机代理转到原上游，摘录和备份可能包含敏感日志。重复执行安装命令可更新运行文件。仅安装 npm 依赖不会更改客户端。
+
+**离线安装**：下载 [v1.0.0 单文件安装器](https://github.com/pgccc/live-compact/releases/download/v1.0.0/live-compact.mjs) 后执行 `node live-compact.mjs`。完成后可以删除下载的文件，保留 Node.js 和用户目录下的运行文件。
+
+| 需要时使用 | 命令 |
+|---|---|
+| 预览安装，不改客户端配置 | `npx --yes live-compact@1 init --dry-run` |
+| 查看服务 | `npx --yes live-compact@1 status` |
+| 查看统计 | `npx --yes live-compact@1 stats` |
+| 撤销并移除自启、运行文件 | `npx --yes live-compact@1 uninstall` |
+
+卸载会保留历史与统计。未改动过客户端配置时按原始快照还原，有后续改动时只回退管理的配置项。请在删除 Node.js 或运行文件前先卸载，避免 Codex 仍指向本机端口。使用自定义 Codex 配置目录或非标准供应商配置的用户，建议先预览。
+
+## 临时试用
+
+```bash
+npx --yes live-compact@1 run codex
+```
+
+仅在本次 CLI 运行时启用代理。把 `codex` 换成 `claude` 或 `agy` 可启动对应 CLI。源码仓库内也可使用 `npm run quickstart -- codex` 临时试用，或 `npm run setup:codex` 完成常驻安装。
+
+## 如何压缩
+
+这是**有损的上下文改写**。代理解析发给模型的历史消息，将部分旧工具轮换成摘录卡。模型当轮只能看到改写后的请求。Codex 自适应模式会按问题补回相关原文，也可以通过 MCP 或命令行查备份。HTTP 层的 gzip、zstd 解压只用于读取请求体。
+
+1. **选区间**。本地按字符粗估 token，默认达到 20,000 后才考虑新切点，保留最近 3 个完整工具轮和最新真实用户消息。云端通常等可选历史积累到 8,000，达到 48,000 时放宽批量门槛。符合条件的长读取从旧到新处理，每次请求最多新增 3 张卡。带 `previous_response_id` 的 Responses 请求直通。
+2. **摘录**。短输出尽量原样保留，普通长输出取前 2、后 6 个有效行。预算允许时再选最多 2 行匹配当前用户标识符的中段内容。单条成功输出超过 32,000 估算 token 时可只留引用。已识别的失败诊断放不下就放弃该次压缩。
+3. **备份与回查**。将原文写入本地备份，读回并验证 SHA-256 后才提交。备份是协议解析出的文本，可能含敏感日志和推理摘要，不保证还原原始请求或附件。默认限额 256 MiB，轮转时保护活跃记录。可用 `live_compact_recall(ref_id, pattern?, start_line?, limit?)` 查询。
+4. **缓存**。后续请求用前驱和区间指纹匹配旧卡，匹配时原样重放。新切点只放在最后一张卡右侧，减少前缀变化。新卡之后的内容仍可能需要重新计算，实际费用要结合缓存价和未命中量评估。
+
+## Codex 默认自适应
+
+[Vue 和 D3 的 360 次请求对照](docs/ADAPTIVE_AB.md) 中，长会话两组逐行复述均为 23/24，按网关标价节省 36.16%。若把关闭组的三次大额未命中全部改按缓存价，重算后仍省 16.54%。短会话均未压缩，两组均为 12/12。
+
+一键接入后自动生效。独立代理的云端 Responses 请求默认启用自适应决策和本地自动召回，沿用客户端已选模型，不切换供应商。无需填写单价、命中率或会话长度。以下命令沿用 Codex 当前模型，跳过本次运行的 Live Compact MCP 挂载。
+
+```bash
+live-compact run codex --no-mcp
+```
+
+- 用 `live-compact doctor` 查看本机 Magpie 提供报价的模型数量。运行 `live-compact doctor --model "MODEL_ID"` 可只读检查价格比。请把 `MODEL_ID` 换成网关目录中的完整模型 ID。检查不会发起推理请求。
+- 代理从上游同一来源的 `/v1/models` 读取与模型 ID 精确匹配的 `pricing.prompt`、`input_cache_read`、`completion`。查询不带用户请求头、密钥或提示词，不跟随重定向，超时 1.2 秒。非空目录缓存 15 分钟，查询失败或空目录 60 秒后重试。无有效报价时不做新切割，仍重放可验证的旧卡片。需要鉴权或不提供报价的网关可手动指定价格比。
+- 代理按会话及模型维护最近的缓存复用率和输出量。把缓存读量除以上次与本次输入的较小值，上限为 1，采用 25% 的新样本权重。缺少缓存计量、首个请求和刚切割后的响应不更新复用率。状态只在进程内保存，最多 256 组，闲置 30 分钟后重新观察。
+- 前两次完成请求用于观察。缓存读价低于普通价 10% 且复用率大于 75% 时，前七次请求不新增切点。回收窗口随已完成请求数增长，最多 24 次。后续用包含未命中风险的读价比和实际输出量估算收益，并扣除重写、回填及推理开销。只在预计节省为正时提交。
+- HTTP 响应头 `x-live-compact-adaptive` 的 `unpriced`、`warming`、`active` 分别表示无报价、仍在观察、已开始评估。详情见 [全新项目的长短会话实测](docs/ADAPTIVE_AB.md)。
+- 显式传入 `--cache-read-ratio` 时使用下方手动策略。`--no-adaptive` 或 `LIVE_COMPACT_ADAPTIVE=false` 可关闭自动判断。代理配置文件字段为 `adaptive`。本地推理、其他协议和直接调用 SDK 或 Magpie 插件不自动获取价目表。
+
+自动识别时，代理将 `namespace/model` 形式的别名视为云端模型。本地模型也使用此类名称时，可设置 `LIVE_COMPACT_ENGINE=local`。查价和转发仍使用完整 ID，`doctor`、压缩日志和备份元数据中的模型字段仅显示最后一段。
+
+## 手动设置成本参数（可选）
+
+如果已知模型的缓存读取价格，可以按单价比例启用云端成本判断。下面的例子适用于缓存读价为普通输入价 2% 的模型。数值只控制本地压缩，不会替你选择上游模型。
+
+```bash
+node dist/cli.js run codex --cache-read-ratio 0.02 --cache-payback-requests 6
+```
+
+`start` 支持相同参数。也可以设置 `LIVE_COMPACT_CACHE_READ_RATIO` 和 `LIVE_COMPACT_CACHE_PAYBACK_REQUESTS`，或在代理配置及 Magpie 选项中设置 `cacheReadRatio`、`cachePaybackRequests`。价格比范围为 0 到 1，关闭自适应且不指定价格比时沿用按长度切分的策略。回收窗口默认为 6 次请求，包含当前请求。
+
+新切点会让原本缓存命中的一段历史失效。设 S 为原文减去卡片的估算 token 数，W 为从切点到上次请求末尾的可复用 token 数，r 为价格比，N 为回收窗口。仅当 `S × (1 + (N − 1) × r) > W × (1 − r)` 时才会提交第一次切割。后面的切点已经位于失效区间内，不重复收费。重放旧卡不受影响。若重启或无法验证历史前缀，则按整个后缀可能已缓存计算。
+
+这是基本输入成本公式，打开自动召回还会扣除下面列出的额外费用。未单独估算缓存写入费。HTTP 响应头 `x-live-compact-cache-decision` 在作出判断时标记 `allow` 或 `defer`。如果以最低费用为首要目标，缓存很便宜且会话很短时可先保持关闭。
+
+[真实 Codex 三组对照](docs/CODEX_AB.md) 中，加入成本判断后比仅压缩便宜 11.3%，比完全关闭贵 14.4%。四个压缩会话中，模型主动召回并答对 11/12 条此前未点名的源码。
+
+## Codex 自动召回
+
+当 Codex 再次发送完整历史，代理会在本次请求中从已校验、将被替换的工具输出里检索原文，作为独立的历史证据放在相关问题之前。它不必先让模型构造正则，也不读取其他会话、隐藏推理或当前磁盘上的源码。先前问题的插入位置随历史一起重放。
+
+```bash
+node dist/cli.js run codex --auto-recall --no-mcp \
+  --cache-read-ratio 0.02 --cache-payback-requests 18 \
+  --output-price-ratio 4 --recall-output-tokens 256
+```
+
+这是上一版长会话实验的手动配置示例。命令沿用当前模型，请按该模型的实际价格调整参数。去掉 `--no-mcp` 可保留工具回查，但模型主动调用会带来额外请求。`--auto-recall` 仅支持完整历史的 Responses，在自适应模式下默认开启，手动策略中按需开启。
+
+- 检索区分大小写。可直接问 camelCase、带数字或下划线的标识符。用反引号标记普通短词，例如“此前的 `queue` 是如何初始化的”。召回按精确标识符匹配，优先定义行，每词最多两个匹配位置。自适应模式尽量保留原始缩进和相邻行，帮助区分声明和续行。没有匹配时不插入摘录。
+- 每个问题最多加 512 个估算 token。单次切割产生的召回额度为其净省量的四分之一，最多 1,024。单个请求含重放总计最多 4,096。只扫描前 100 万个工具文本字符，忽略超过 320 字符的行。大文件、重名变量和纯语义问题可能漏召回。
+- 开启价格判断后，除缓存重写外，每个新切点还扣除预计的回填输入、后续缓存读取和额外输出费用。手动策略的额外输出预算包含推理，默认 256，输出单价默认按普通输入的 4 倍。自适应模式按近期输出量预留 128–1,024 token，并使用网关报价。若发现 MCP 召回工具，还预留一次缓存前缀读取。额度用于预测，不约束模型真实推理量。最终看上游 usage，不能把推理或已回填的输入重复计费。
+- 环境变量为 `LIVE_COMPACT_AUTO_RECALL`、`LIVE_COMPACT_OUTPUT_PRICE_RATIO` 和 `LIVE_COMPACT_RECALL_OUTPUT_TOKENS`，对应代理配置 `autoRecall`、`outputPriceRatio` 和 `recallOutputTokens`。响应头 `x-live-compact-auto-recall-tokens` 含本次请求中的历史回填估算量（含重放）。
+
+[长会话实测及限制](docs/LONG_AB.md) · [逐请求用量](docs/codex-long.csv)
 
 ## 架构目录
 
@@ -36,7 +123,7 @@ src/
 ├── mcp/server.ts       # 零外部依赖 MCP stdio 服务（live_compact_recall / live_compact_status / live_compact_list）
 └── cli.ts              # 统一 CLI（start / mcp / stats / doctor / recall / setup）
 agy-plugin/             # Antigravity 官方插件清单（plugin.json / hooks.json / mcp_config.json）
-docs/BENCHMARK.md       # 历史 Codex A/B 对照实测数据表
+docs/BENCHMARK.md       # 历史 Codex A/B 对照与离线复测
 ```
 
 ## 构建与测试
@@ -46,41 +133,38 @@ npm install
 npm run typecheck
 npm run build
 npm test
+npm run test:installer
 ```
 
-## 接入方式
+## 其他接入方式
 
-### 方式 A：零配置试用（无 Magpie，不改任何本机配置，退出即清）
+### 方式 A：临时代理
 
 ```bash
-# 零安装直接体验（或先 npm install -g live-compact）：
-npx live-compact run claude
-npx live-compact run codex
-npx live-compact run agy
+node dist/cli.js run codex
+node dist/cli.js run claude
+node dist/cli.js run agy
 ```
 
-自动拉起随进程生死的本地随机端口代理，自动继承你原有的 `ANTHROPIC_BASE_URL` / `openai_base_url` / `GOOGLE_GEMINI_BASE_URL` 并临时挂载 `live_compact_recall` MCP，关闭 CLI 后不留任何进程或配置改动。
+临时代理监听本机随机端口，客户端退出后关闭，不改客户端配置。统计和备份会留在本地。Codex、Claude 默认尝试临时挂载 MCP，AGY 的 `run` 仅覆盖支持自定义 Gemini 网关的 CLI。使用 Google 登录的 AGY 插件请看方式 B。
 
-### 方式 B：一键常驻模式（无 Magpie，覆盖 Codex Desktop / Claude Desktop / AGY App）
+### 方式 B：独立安装与常驻接入
 
-```bash
-npm install -g live-compact
-live-compact enable              # 自动注册 launchd/systemd 常驻代理 + 快照备份 + 增量接入已检测客户端
-live-compact disable             # 一键停止后台服务并按快照还原原始配置
-```
-
-支持按端启用或演练：
+想使用全局命令，可执行 `npm install -g live-compact@1`。在源码仓库执行 `npm run install:global`，会构建并复制到 npm 全局目录，不依赖源码目录。也可以在构建机执行 `npm pack`，把生成的包交给其他机器，用 `npm install -g --ignore-scripts ./live-compact-1.0.0.tgz` 安装。手动常驻接入和上面的一键安装任选其一。
 
 ```bash
-live-compact enable codex --dry-run
-live-compact enable codex claude
+live-compact setup codex       # 只读预览，省略 codex 可检测本机配置目录
+live-compact enable codex      # 确认后接入，macOS 用 launchd，Linux 用 systemd --user
 live-compact service status
+live-compact disable codex     # 撤销，建议在卸载软件前执行
 ```
+
+可显式指定 `codex claude` 多个目标。AGY 通过 `live-compact enable agy` 安装插件。未指定目标且未检测到配置目录时，`enable` 退出并提示指定客户端。仅试用时无需执行 `enable`。
 
 ### 方式 C：Magpie 原生插件（已有 Magpie 时最省心，零额外端口）
 
 ```bash
-magpie plugin add "$PWD"
+magpie plugin add "$PWD"  # 在仓库根目录运行
 # 可选调参（例如仅对 Codex 启用）：
 magpie plugin options live-compact '{"agents":["codex"],"minTokens":20000,"keepRounds":3,"engine":"auto"}'
 ```
@@ -94,4 +178,6 @@ live-compact stats
 
 ## 实测数据与对比表
 
-完整 Codex 真实多轮 A/B 基准数据（6/6 零失忆、总输入 -30.7%、末轮窗口 -43.8%、单次代理延迟 4.65 ms）与逐刀明细见 [docs/BENCHMARK.md](docs/BENCHMARK.md)。
+[历史 Codex A/B 与离线复测](docs/BENCHMARK.md) 分开报告模型答题、请求内可见性和备份命中。历史 6 题均答对，累计输入减少 30.7%，未命中输入增加 49,778。用 `npm run bench -- 1` 可以更换随机种子复测本地摘录，无需模型或 API 密钥。
+
+线上评测会产生费用。复测前请将 `LIVE_COMPACT_BENCH_MODEL` 设为网关目录中的完整模型 ID。脚本会先核对单价。原始会话和网关日志可能包含路由信息和本地路径，请勿直接公开。

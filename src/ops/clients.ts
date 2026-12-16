@@ -16,6 +16,7 @@
  * 5. AGY uninstall removes ONLY managed plugin files and removes directory only if empty.
  */
 
+import { VERSION } from "../version.js";
 import { randomBytes } from "node:crypto";
 import {
   chmodSync,
@@ -47,6 +48,12 @@ export interface ProxyConfigFile {
   agents?: string[];
   minTokens?: number;
   keepRounds?: number;
+  adaptive?: boolean;
+  autoRecall?: boolean;
+  outputPriceRatio?: number;
+  recallOutputTokens?: number;
+  cacheReadRatio?: number;
+  cachePaybackRequests?: number;
   engine?: "auto" | "cloud" | "local";
 }
 
@@ -205,6 +212,12 @@ export function readProxyConfig(path: string): ProxyConfigFile {
             typeof parsed.geminiUpstream === "string" ? parsed.geminiUpstream : undefined,
           agents: Array.isArray(parsed.agents) ? parsed.agents : undefined,
           minTokens: typeof parsed.minTokens === "number" ? parsed.minTokens : undefined,
+          adaptive: typeof parsed.adaptive === "boolean" ? parsed.adaptive : undefined,
+          autoRecall: typeof parsed.autoRecall === "boolean" ? parsed.autoRecall : undefined,
+          outputPriceRatio: typeof parsed.outputPriceRatio === "number" ? parsed.outputPriceRatio : undefined,
+          recallOutputTokens: typeof parsed.recallOutputTokens === "number" ? parsed.recallOutputTokens : undefined,
+          cacheReadRatio: typeof parsed.cacheReadRatio === "number" ? parsed.cacheReadRatio : undefined,
+          cachePaybackRequests: typeof parsed.cachePaybackRequests === "number" ? parsed.cachePaybackRequests : undefined,
           keepRounds: typeof parsed.keepRounds === "number" ? parsed.keepRounds : undefined,
           engine:
             parsed.engine === "auto" || parsed.engine === "cloud" || parsed.engine === "local"
@@ -801,7 +814,7 @@ export function enableClient(
   const pluginJson = JSON.stringify(
     {
       name: "live-compact",
-      version: "0.1.0",
+      version: VERSION,
       description:
         "Ingress compaction for oversized tool outputs + live_compact_recall MCP tool for Antigravity (AGY).",
       hooks: "./hooks.json",
