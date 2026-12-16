@@ -24,16 +24,17 @@ export const DEFAULT_CONFIG: LiveCompactConfig = {
 };
 
 function parsePositiveInt(value: unknown): number | undefined {
-  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
-    return Math.floor(value);
-  }
-  if (typeof value === "string") {
-    const trimmed = value.trim();
-    if (!trimmed) return undefined;
-    const n = Number(trimmed);
-    if (Number.isFinite(n) && n > 0) return Math.floor(n);
-  }
-  return undefined;
+  const n =
+    typeof value === "number"
+      ? value
+      : typeof value === "string" && value.trim()
+        ? Number(value.trim())
+        : Number.NaN;
+  if (!Number.isFinite(n)) return undefined;
+  // A fraction below 1 floors to 0, which would break the positive invariant
+  // callers rely on (e.g. minTokens or shadowMaxBytes resolving to 0).
+  const floored = Math.floor(n);
+  return floored > 0 ? floored : undefined;
 }
 
 function nonNegative(value: unknown, fallback: number): number {
