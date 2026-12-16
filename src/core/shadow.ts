@@ -542,7 +542,14 @@ export class ShadowStore {
 
     const lines = raw.split("\n");
     const totalLines = lines.length;
-    const limit = Math.max(1, Math.min(400, query.limit ?? 120));
+    // A NaN limit would make every bound comparison false and return all
+    // matching lines; fractional values would produce fractional line numbers.
+    const limit =
+      query.limit !== undefined && Number.isFinite(query.limit)
+        ? Math.max(1, Math.min(400, Math.trunc(query.limit)))
+        : query.limit !== undefined && query.limit > 0
+          ? 400
+          : 120;
 
     if (query.pattern) {
       let re: RegExp;
@@ -569,7 +576,10 @@ export class ShadowStore {
       };
     }
 
-    const startLine = Math.max(1, query.startLine ?? 1);
+    const startLine =
+      query.startLine !== undefined && Number.isFinite(query.startLine)
+        ? Math.max(1, Math.trunc(query.startLine))
+        : 1;
     const slice = lines.slice(startLine - 1, startLine - 1 + limit);
     const numbered = slice.map((line, idx) => `${startLine + idx}: ${line}`);
     return {
