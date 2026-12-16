@@ -22,7 +22,7 @@ npx --yes live-compact@latest init
 
 安装器在当前用户目录下保存独立运行文件，备份 Codex 配置，启用本地代理和 MCP，注册登录自启并检查服务是否健康。首次安装默认使用 `127.0.0.1:3426`，占用时自动选择可用端口。请求会经本机代理转到原上游，摘录和备份可能包含敏感日志。重复执行安装命令可更新运行文件。仅安装 npm 依赖不会更改客户端。
 
-**离线安装**：下载 [v1.0.1 单文件安装器](https://github.com/pgccc/live-compact/releases/download/v1.0.1/live-compact.mjs) 后执行 `node live-compact.mjs`。完成后可以删除下载的文件，保留 Node.js 和用户目录下的运行文件。
+**离线安装**：下载 [v1.0.2 单文件安装器](https://github.com/pgccc/live-compact/releases/download/v1.0.2/live-compact.mjs) 后执行 `node live-compact.mjs`。完成后可以删除下载的文件，保留 Node.js 和用户目录下的运行文件。
 
 | 需要时使用 | 命令 |
 |---|---|
@@ -154,7 +154,7 @@ node dist/cli.js run agy
 
 ### 方式 B：独立安装与常驻接入
 
-想使用全局命令，可执行 `npm install -g live-compact@latest`。在源码仓库执行 `npm run install:global`，会构建并复制到 npm 全局目录，不依赖源码目录。也可以在构建机执行 `npm pack`，把生成的包交给其他机器，用 `npm install -g --ignore-scripts ./live-compact-1.0.1.tgz` 安装。手动常驻接入和上面的一键安装任选其一。
+想使用全局命令，可执行 `npm install -g live-compact@latest`。在源码仓库执行 `npm run install:global`，会构建并复制到 npm 全局目录，不依赖源码目录。也可以在构建机执行 `npm pack`，把生成的包交给其他机器，用 `npm install -g --ignore-scripts ./live-compact-1.0.2.tgz` 安装。手动常驻接入和上面的一键安装任选其一。
 
 ```bash
 live-compact setup codex       # 只读预览，省略 codex 可检测本机配置目录

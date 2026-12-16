@@ -28,7 +28,7 @@ The installer saves a standalone runtime, backs up the Codex configuration, sets
 
 **Privacy.** Requests pass through the local proxy to the configured upstream. Excerpts and backups can contain sensitive tool output, logs, and reasoning summaries. Review them before sharing.
 
-**Offline installation.** Download the [v1.0.1 standalone installer](https://github.com/pgccc/live-compact/releases/download/v1.0.1/live-compact.mjs) and run `node live-compact.mjs`. You can delete the downloaded copy afterward. Keep Node.js and the installed runtime.
+**Offline installation.** Download the [v1.0.2 standalone installer](https://github.com/pgccc/live-compact/releases/download/v1.0.2/live-compact.mjs) and run `node live-compact.mjs`. You can delete the downloaded copy afterward. Keep Node.js and the installed runtime.
 
 | Task | Command |
 |---|---|
@@ -171,7 +171,7 @@ The proxy listens on a random loopback port and exits with the client. Client co
 
 ### Global CLI and persistent setup
 
-Install with `npm install -g live-compact@latest`. In a checkout, `npm run install:global` builds and copies the package to the global npm directory. You can also run `npm pack` on a build machine, transfer the archive, and install it with `npm install -g --ignore-scripts ./live-compact-1.0.1.tgz`.
+Install with `npm install -g live-compact@latest`. In a checkout, `npm run install:global` builds and copies the package to the global npm directory. You can also run `npm pack` on a build machine, transfer the archive, and install it with `npm install -g --ignore-scripts ./live-compact-1.0.2.tgz`.
 
 Use the following commands as an alternative to `init`.
 
