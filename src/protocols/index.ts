@@ -16,11 +16,14 @@ export function getProtocolAdapter(protocol: ProtocolKind): ProtocolAdapter {
 }
 
 export function detectProtocolFromPath(path: string): ProtocolKind | null {
-  const clean = path.split("?")[0] || "";
-  if (clean.endsWith("/messages") || clean.includes("/v1/messages")) return "anthropic";
-  if (clean.endsWith("/responses") || clean.includes("/responses")) return "responses";
-  if (clean.endsWith("/chat/completions") || clean.includes("/chat/completions")) return "chat";
-  if (clean.includes(":generateContent") || clean.includes(":streamGenerateContent")) return "gemini";
+  // Match the generation endpoint as the terminal segment only, so auxiliary
+  // subpaths such as /v1/messages/count_tokens or /v1/responses/compact are
+  // forwarded untouched instead of being rewritten as generation requests.
+  const clean = (path.split("?")[0] || "").replace(/\/+$/, "");
+  if (clean.endsWith("/messages")) return "anthropic";
+  if (clean.endsWith("/responses")) return "responses";
+  if (clean.endsWith("/chat/completions")) return "chat";
+  if (clean.endsWith(":generateContent") || clean.endsWith(":streamGenerateContent")) return "gemini";
   return null;
 }
 
