@@ -11,6 +11,7 @@ function engine(t: TestContext, overrides: Record<string, unknown> = {}) {
   const shadowDir = mkdtempSync(join(tmpdir(), "live-compact-cost-"));
   t.after(() => rmSync(shadowDir, { recursive: true, force: true }));
   return new LiveCompactEngine({ shadowDir, engine: "cloud", cacheReadRatio: 0.02,
+    continuity: false,
     minTokens: 1, ...overrides }, {});
 }
 

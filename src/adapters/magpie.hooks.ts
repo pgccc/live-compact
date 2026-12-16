@@ -18,6 +18,7 @@ import type { ProtocolKind } from "../core/types.js";
 
 export interface MagpieHookContext {
   protocol?: string;
+  contextWindow?: number;
   model?: string;
   stream?: boolean;
   path?: string;
@@ -77,6 +78,7 @@ export async function onRequest(
     const agent = ctx.caller?.agent || ctx.agent || "magpie";
     const outcome = engine.processRequest(body, {
       protocol,
+      contextWindow: ctx.contextWindow,
       sessionHint: ctx.session || undefined,
       agent,
       model: ctx.model || (typeof body.model === "string" ? body.model : undefined),

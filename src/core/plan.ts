@@ -186,7 +186,7 @@ function isUserBoundary(item: CanonicalItem | undefined): boolean {
 // These items have no representation in a card. Never silently consume a
 // developer/system instruction or a host notice during ordinary batching.
 export function isPinnedMessage(item: CanonicalItem): boolean {
-  return item.role === "system" || (item.role === "user" && !item.isGenuineUserBoundary);
+  return !!item.hasAttachment || item.role === "system" || (item.role === "user" && !item.isGenuineUserBoundary);
 }
 
 function spanTokens(items: CanonicalItem[], start: number, end: number): number {
@@ -206,7 +206,7 @@ function nonUserGain(items: CanonicalItem[], start: number, end: number): number
   return gain;
 }
 
-function isBalanced(items: CanonicalItem[], start: number, end: number): boolean {
+export function isBalanced(items: CanonicalItem[], start: number, end: number): boolean {
   if (start < 0 || end < start || end >= items.length) return false;
   if (!items[start]!.balancedBefore) return false;
   if (!items[end]!.balancedAfter) return false;
@@ -449,13 +449,19 @@ function repeatedIdentifiers(text: string): Set<string> {
 const TASK_IDENTIFIER = /(?<![\w$])[a-zA-Z_$][\w$]{3,}/g;
 
 function matchingMiddleLines(lines: string[], terms: ReadonlySet<string>): string[] {
-  if (!terms.size) return [];
+  // A compact test summary or declaration is useful when the question names
+  // no symbols. Exact task matches still get first use of the middle budget.
+  const evidence: number[] = [];
   // Prefer rare terms to common words in a natural-language question. Keep
   // only one position per term so memory is bounded by the task, not the log.
   const hits = new Map<string, { count: number; first: number }>();
   for (let i = 2; i < lines.length - 6; i++) {
     const line = lines[i]!;
     if (line.length > LINE_TEST) continue;
+    if (evidence.length < 2 && /^\s*(?:\d+[:|\t]\s*)?(?:export |async )?(?:class |function |def |fn |interface |Tests?:|Test Suites:|\d+ passed\b)/i.test(line)) {
+      evidence.push(i);
+    }
+    if (!terms.size) continue;
     for (const word of line.match(TASK_IDENTIFIER) ?? []) {
       if (!terms.has(word)) continue;
       const hit = hits.get(word);
@@ -468,6 +474,10 @@ function matchingMiddleLines(lines: string[], terms: ReadonlySet<string>): strin
   for (const hit of ranked) {
     if (picked.size === 2) break;
     picked.add(hit.first);
+  }
+  for (const i of evidence) {
+    if (picked.size === 2) break;
+    picked.add(i);
   }
   return [...picked].sort((a, b) => a - b).map((i) => lines[i]!);
 }
@@ -588,7 +598,7 @@ export function formatShadowBackup(spanItems: CanonicalItem[], refId: string): s
  */
 export function buildCard(
   spanItems: CanonicalItem[],
-  opts: { refId: string; pointerOnly?: boolean; taskText?: string; localRecallOnly?: boolean },
+  opts: { refId: string; pointerOnly?: boolean; taskText?: string; localRecallOnly?: boolean; requiredEvidence?: string },
 ): CutCard {
   const { refId, pointerOnly = false } = opts;
   const preamble = opts.localRecallOnly
@@ -601,7 +611,7 @@ export function buildCard(
   );
 
   // Pointer-only branch for oversized single successful tool results (> pointerTokens)
-  if (pointerOnly) {
+  if (pointerOnly && !opts.requiredEvidence) {
     const toolLines: string[] = [];
     for (const it of spanItems) {
       if (it.role === "tool") {
@@ -710,10 +720,19 @@ export function buildCard(
     toolBlocks.push(`[tool] 另有 ${skippedTools} 条工具输出已省略（完整内容在 ${refId}）`);
   }
 
+  // Single-result headers already include name, id and the first command line.
+  // Keep standalone actions for omitted results and multi-result protocol blocks.
+  const rendered = new Map<string, CanonicalItem>();
+  for (const { idx } of chosenTools) {
+    const tool = toolItems[idx]!;
+    if (tool.toolResultIds.length === 1) rendered.set(tool.toolResultIds[0]!, tool);
+  }
   // Record concrete tool-call actions (never unverified assistant completion claims)
   const callLines: string[] = [];
   for (const it of spanItems) {
     for (const tc of it.toolCalls) {
+      const result = rendered.get(tc.id);
+      if (result?.toolName === tc.name && result.command === tc.command) continue;
       const cmd = tc.command ? ` ${tc.command.split("\n")[0]!.trim().slice(0, 90)}` : "";
       callLines.push(`- ${tc.name}(${tc.id})${cmd}`);
     }
@@ -775,6 +794,7 @@ export function buildCard(
     sections.push(`工具结果摘录:\n${toolBlocks.join("\n")}`);
   }
 
+  if (opts.requiredEvidence) sections.push(opts.requiredEvidence);
   if (hardLines.length > 0) {
     sections.push(`关键事实与代码线索:\n${hardLines.join("\n")}`);
   }
@@ -787,6 +807,10 @@ export function buildCard(
 
   let cardText = sections.join("\n\n");
   if (cardText.length > CARD_BODY_BUDGET) {
+    if (opts.requiredEvidence) {
+      return { ok: false, text: "", refId, needsBackup: true, failureDiagnosticsComplete: false,
+        reason: "required evidence exceeds card budget" };
+    }
     // Never truncate failed tools; trim hardLines first if card is overly verbose
     const compactSections = sections.filter((s) => !s.startsWith("关键事实与代码线索:"));
     cardText = compactSections.join("\n\n");

@@ -10,7 +10,7 @@ import { RECALL_MARK } from "../src/core/auto-recall.js";
 function fixture(t: TestContext, options: Record<string, unknown> = {}) {
   const shadowDir = mkdtempSync(join(tmpdir(), "recall-test-"));
   t.after(() => rmSync(shadowDir, {force:true, recursive:true}));
-  const engine = new LiveCompactEngine({engine:"cloud", minTokens:1, shadowDir, autoRecall:true, ...options}, {});
+  const engine = new LiveCompactEngine({ continuity: false, engine:"cloud", minTokens:1, shadowDir, autoRecall:true, ...options}, {});
   const input: Record<string, unknown>[] = [{role:"user", content:"Inspect the implementation."}];
   for (let i=0; i<4; i++) {
     const output = i ? "ok" : [

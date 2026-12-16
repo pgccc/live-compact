@@ -72,6 +72,7 @@ describe("LiveCompactEngine — Anthropic Messages invariants", () => {
     try {
       const engine = new LiveCompactEngine({
         shadowDir: dir,
+        continuity: false,
         minTokens: 2000,
         chunkMin: 500,
         chunkMax: 32000,
@@ -150,6 +151,7 @@ describe("LiveCompactEngine — Anthropic Messages invariants", () => {
     try {
       const engine = new LiveCompactEngine({
         shadowDir: dir,
+        continuity: false,
         minTokens: 1500,
         chunkMin: 400,
         keepRounds: 3,
@@ -176,6 +178,7 @@ describe("LiveCompactEngine — Anthropic Messages invariants", () => {
     try {
       const engine = new LiveCompactEngine({
         shadowDir: dir,
+        continuity: false,
         minTokens: 2000,
         chunkMin: 500,
         keepRounds: 3,
@@ -209,6 +212,7 @@ describe("LiveCompactEngine — OpenAI Responses (Codex CLI & Desktop)", () => {
     try {
       const engine = new LiveCompactEngine({
         shadowDir: dir,
+        continuity: false,
         minTokens: 2000,
         chunkMin: 500,
         keepRounds: 3,
@@ -294,6 +298,7 @@ describe("LiveCompactEngine — Chat Completions & Gemini", () => {
     try {
       const engine = new LiveCompactEngine({
         shadowDir: dir,
+        continuity: false,
         minTokens: 1500,
         chunkMin: 400,
         keepRounds: 2,

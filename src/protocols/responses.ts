@@ -207,6 +207,8 @@ export const responsesAdapter: ProtocolAdapter = {
 
       return {
         wireIndex: idx,
+        hasAttachment: [raw.output, raw.content].some(parts => Array.isArray(parts) &&
+          parts.some(p => typeof p !== "string" && !["text", "input_text", "output_text"].includes(p?.type))),
         role,
         isGenuineUserBoundary,
         isCheckpoint: isCkpt,

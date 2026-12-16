@@ -19,6 +19,7 @@ function compactOptions(t: TestContext) {
     shadowDir,
     enabled: true,
     agents: [],
+    continuity: false,
     minTokens: 100,
     chunkMin: 200,
     chunkMax: 32_000,

@@ -16,6 +16,7 @@ export interface CanonicalToolCall {
 }
 
 export interface CanonicalItem {
+  hasAttachment?: boolean;
   /** Original index in the client wire array. */
   wireIndex: number;
   role: CanonicalRole;
@@ -77,6 +78,9 @@ export interface CutCard {
 }
 
 export interface CutRecord {
+  /** Count of completed rounds in the unmodified history when first committed. */
+  committedRounds?: number;
+  highWater?: boolean;
   cutId: string;
   refId: string;
   createdAt: string;
@@ -113,6 +117,10 @@ export interface SessionLedger {
 }
 
 export interface LiveCompactConfig {
+  continuity: boolean;
+  contextWindow?: number;
+  cooldownSteps: number;
+  batchMinSavings: number;
   enabled: boolean;
   /** Case-insensitive agent allowlist. An empty list allows all agents. */
   agents?: string[];
@@ -155,12 +163,14 @@ export interface LiveCompactConfig {
 }
 
 export interface ModelPrices {
+  contextWindow?: number;
   input: number;
   cached: number;
   output: number;
 }
 
 export interface RequestMeta {
+  contextWindow?: number;
   /** Omitted for manual policy, null if the gateway has no usable price. */
   prices?: ModelPrices | null;
   protocol: ProtocolKind;

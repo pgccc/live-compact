@@ -14,13 +14,15 @@ import { autoRecall, recallAllowance } from "./auto-recall.js";
 import { AdaptiveCosts, expectedInputSavings, recallReserve } from "./cost.js";
 import { getProtocolAdapter } from "../protocols/index.js";
 import { resolveConfig, type PartialConfigInput } from "./config.js";
-import { buildCard, formatShadowBackup, isPinnedMessage, selectNextCut } from "./plan.js";
+import { planBatch, pressure } from "./continuity.js";
+import { finishedToolRounds, buildCard, formatShadowBackup, isPinnedMessage, selectNextCut } from "./plan.js";
 import { generateRefId, ShadowStore } from "./shadow.js";
 import { fingerprintObject, modelLabel, resolveEngineMode, sha256Hex } from "./tokens.js";
 import type {
   CanonicalItem,
   CompactOutcome,
   CutRecord,
+  CutSpan,
   LiveCompactConfig,
   ProtocolKind,
   RequestMeta,
@@ -240,13 +242,67 @@ export class LiveCompactEngine {
     let newSavedTokens = 0;
     const inFlightBackups = new Set<string>();
 
-    for (let attempt = 0; attempt < this.config.maxCutsPerTurn; attempt += 1) {
+    const cfg = this.config;
+    const originalRounds = cfg.continuity ? finishedToolRounds(view.items).length : 0;
+    const previousCut = ledger.cuts.at(-1);
+    const initialItems = slices.map(s => s.item);
+    const initialTotal = view.overheadTokens + initialItems.reduce((sum, it) => sum + it.tokens, 0);
+    const policy = cfg.continuity ? pressure(cfg, initialTotal, meta.contextWindow ?? meta.prices?.contextWindow,
+      previousCut?.committedRounds === undefined ? Infinity : originalRounds - previousCut.committedRounds,
+      previousCut?.highWater) : undefined;
+    const batch = policy && (!adaptive || adaptive.status === "active")
+      ? planBatch(initialItems, cfg, policy, text => adapter.estimateCheckpointTokens(text),
+          "cut", automatic && !hasRecallTool)
+      : [];
+    // Price the complete batch before committing the first card. Only its earliest
+    // replacement invalidates a cached suffix. Each card has its own recall reserve.
+    const withinBudget = (start: number, gains: number[], total: number) => {
+      if (ratio === undefined) return true;
+      const previous = this.prefixes.get(prefixKey);
+      const end = previous && previous.length <= initialItems.length &&
+        previous.hash === computeSpanHash(initialItems, 0, previous.length - 1) ? previous.length : initialItems.length;
+      const warmTokens = firstNewCutIndex === undefined
+        ? initialItems.slice(start, end).reduce((sum, it) => sum + it.tokens, 0) : 0;
+      const window = forecast?.window ?? cfg.cachePaybackRequests;
+      const saved = gains.reduce((sum, gain) => sum + gain, 0);
+      const reserve = automatic ? gains.reduce((sum, gain) => sum + recallReserve(
+        recallAllowance(gain), forecast?.extraOutput ?? cfg.recallOutputTokens,
+        forecast?.outputRatio ?? cfg.outputPriceRatio, ratio, window, hasRecallTool ? total - saved : 0,
+      ), 0) : 0;
+      const expectedSavings = expectedInputSavings(saved, warmTokens, ratio, window) - reserve;
+      cacheDecision ??= { warmTokens, expectedSavings, recallReserve: reserve, deferred: expectedSavings <= 0 };
+      return expectedSavings > 0;
+    };
+    const archive = (span: CutSpan, refId: string, cardTokens: number) => {
+      const items = slices.slice(span.start, span.end + 1).map(s => s.item);
+      const backup = this.store.writeBackup(sessionKey, refId, formatShadowBackup(items, refId), {
+        protocol: meta.protocol, agent: meta.agent ?? "unknown", model: modelLabel(meta.model ?? ""),
+        origStart: slices[span.start]!.origStart, origEnd: slices[span.end]!.origEnd,
+        originalTokens: span.tokens, cardTokens,
+      }, inFlightBackups);
+      if (backup.ok) inFlightBackups.add(backup.fullPath);
+      return backup;
+    };
+    // A partial batch can fall below the minimum gain. Verify the entire set first.
+    const verified = new Map<string, ReturnType<typeof archive>>();
+    if (batch.length && !withinBudget(batch[0]!.start, batch.map(c => c.saved), initialTotal)) batch.length = 0;
+    for (const cut of batch) {
+      const backup = archive(cut, cut.refId, cut.cardTokens);
+      if (!backup.ok) {
+        batch.length = 0;
+        break;
+      }
+      verified.set(cut.refId, backup);
+    }
+    let removed = 0;
+    for (let attempt = 0; attempt < (cfg.continuity ? batch.length : cfg.maxCutsPerTurn); attempt += 1) {
       if (adaptive && adaptive.status !== "active") break;
       const currentItems = slices.map((s) => s.item);
       const currentTotal =
         view.overheadTokens + currentItems.reduce((acc, it) => acc + it.tokens, 0);
 
-      const candidate = selectNextCut(currentItems, {
+      const next = batch[attempt];
+      const candidate = next ? { ...next, start: next.start - removed, end: next.end - removed } : selectNextCut(currentItems, {
         engine: engineMode,
         totalTokens: currentTotal,
         minTokens: this.config.minTokens,
@@ -271,8 +327,8 @@ export class LiveCompactEngine {
       if (containsCheckpoint) break;
 
       const spanItems = slices.slice(candidate.start, candidate.end + 1).map((s) => s.item);
-      const refId = generateRefId("cut");
-      const card = buildCard(spanItems, {
+      const refId = next?.refId ?? generateRefId("cut");
+      const card = next ? { ok: true, text: next.text } : buildCard(spanItems, {
         refId,
         pointerOnly: candidate.pointerOnly,
         taskText,
@@ -290,50 +346,9 @@ export class LiveCompactEngine {
         break;
       }
 
-      // Only the first new cut invalidates a cached suffix. Each additional
-      // cut still has its own retrieval and reasoning allowance.
-      if (ratio !== undefined) {
-        const previous = this.prefixes.get(prefixKey);
-        const samePrefix = previous && previous.length <= currentItems.length &&
-          previous.hash === computeSpanHash(currentItems, 0, previous.length - 1);
-        const warmEnd = samePrefix ? previous.length : currentItems.length;
-        const warmTokens = firstNewCutIndex === undefined
-          ? currentItems.slice(candidate.start, warmEnd).reduce((sum, it) => sum + it.tokens, 0) : 0;
-        const saved = candidate.tokens - cardTokens;
-        const window = forecast?.window ?? this.config.cachePaybackRequests;
-        const reserve = automatic ? recallReserve(
-          recallAllowance(saved), forecast?.extraOutput ?? this.config.recallOutputTokens,
-          forecast?.outputRatio ?? this.config.outputPriceRatio,
-          ratio, window, hasRecallTool ? currentTotal - saved : 0,
-        ) : 0;
-        const expectedSavings = expectedInputSavings(saved, warmTokens, ratio, window) - reserve;
-        cacheDecision ??= { warmTokens, expectedSavings, recallReserve: reserve, deferred: expectedSavings <= 0 };
-        if (expectedSavings <= 0) break;
-      }
-
-      // Write and SHA-256 verify shadow backup BEFORE mutating context (fail-closed)
-      const shadowBody = formatShadowBackup(spanItems, refId);
-      const backup = this.store.writeBackup(
-        sessionKey,
-        refId,
-        shadowBody,
-        {
-          protocol: meta.protocol,
-          agent: meta.agent ?? "unknown",
-          model: modelLabel(meta.model ?? ""),
-          origStart: slices[candidate.start]!.origStart,
-          origEnd: slices[candidate.end]!.origEnd,
-          originalTokens: candidate.tokens,
-          cardTokens,
-        },
-        inFlightBackups,
-      );
-
-      if (!backup.ok) {
-        // Fail-closed: backup failed -> leave original span intact
-        break;
-      }
-      inFlightBackups.add(backup.fullPath);
+      if (!next && !withinBudget(candidate.start, [candidate.tokens - cardTokens], currentTotal)) break;
+      const backup = next ? verified.get(refId) : archive(candidate, refId, cardTokens);
+      if (!backup?.ok) break;
 
       const origStart = slices[candidate.start]!.origStart;
       const origEnd = slices[candidate.end]!.origEnd;
@@ -343,7 +358,9 @@ export class LiveCompactEngine {
       const migratedCache = findCacheControlInSpan(view.items, origStart, origEnd);
       const savedTokens = candidate.tokens - cardTokens;
 
+      removed += candidate.end - candidate.start;
       const record: CutRecord = {
+        ...(policy ? { committedRounds: originalRounds, highWater: policy.high } : {}),
         cutId: randomUUID(),
         refId,
         createdAt: new Date().toISOString(),

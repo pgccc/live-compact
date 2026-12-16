@@ -177,6 +177,9 @@ export const anthropicAdapter: ProtocolAdapter = {
       const parts = extractMessageParts(msg, callIndex);
       return {
         wireIndex: idx,
+        hasAttachment: Array.isArray(msg.content) && msg.content.some(b =>
+          !["text", "tool_use", "tool_result", "thinking"].includes(b?.type ?? "") ||
+          (Array.isArray(b.content) && b.content.some(p => p?.type !== "text"))),
         role: parts.role,
         isGenuineUserBoundary: parts.isGenuineUserBoundary,
         isCheckpoint: parts.isCheckpoint,

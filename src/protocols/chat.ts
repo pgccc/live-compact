@@ -108,6 +108,7 @@ export const chatAdapter: ProtocolAdapter = {
 
       return {
         wireIndex: idx,
+        hasAttachment: Array.isArray(msg.content) && msg.content.some(p => p?.type !== "text"),
         role,
         isGenuineUserBoundary: role === "user" && text.trim().length > 0,
         isCheckpoint: isCkpt,

@@ -422,6 +422,7 @@ describe("Deploy UX — Codex P1 review regressions", () => {
     // If a committed backup file is removed externally, engine stops replaying it (fail-closed)
     const engine = new LiveCompactEngine({
       shadowDir,
+      continuity: false,
       minTokens: 100,
       chunkMin: 200,
       keepRounds: 2,

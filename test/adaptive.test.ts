@@ -61,7 +61,7 @@ it("discovers gateway prices without user headers and adapts to actual completed
   const address=gateway.address();
   assert.ok(address && typeof address!=="string");
   const shadowDir=mkdtempSync(join(tmpdir(),"adaptive-"));
-  const proxy=createLiveCompactProxy({port:0,upstream:"http://127.0.0.1:"+address.port,compactOptions:{engine:"cloud",shadowDir}});
+  const proxy=createLiveCompactProxy({port:0,upstream:"http://127.0.0.1:"+address.port,compactOptions:{continuity:false,engine:"cloud",shadowDir}});
   const {port}=await proxy.listen();
   t.after(async()=>{await proxy.close();gateway.close();rmSync(shadowDir,{recursive:true,force:true});});
   const input:unknown[]=[{role:"user",content:"read"}];

@@ -29,7 +29,7 @@ The installer saves a standalone runtime, backs up the Codex configuration, sets
 
 **Privacy.** Requests pass through the local proxy to the configured upstream. Excerpts and backups can contain sensitive tool output, logs, and reasoning summaries. Review them before sharing.
 
-**Offline installation.** Download the [v1.0.2 standalone installer](https://github.com/pgccc/live-compact/releases/download/v1.0.2/live-compact.mjs) and run `node live-compact.mjs`. You can delete the downloaded copy afterward. Keep Node.js and the installed runtime.
+**Offline installation.** Download the [v1.1.2 standalone installer](https://github.com/pgccc/live-compact/releases/download/v1.1.2/live-compact.mjs) and run `node live-compact.mjs`. You can delete the downloaded copy afterward. Keep Node.js and the installed runtime.
 
 | Task | Command |
 |---|---|
@@ -52,10 +52,12 @@ Replace `codex` with `claude` or `agy` to launch another CLI. From a checkout, u
 
 **Compaction is lossy.** The proxy replaces selected older tool turns with excerpt cards. The model sees only the rewritten request for that turn. Codex can retrieve relevant text automatically, and you can inspect backups through MCP or the CLI. HTTP decompression only lets the proxy read encoded request bodies.
 
-1. **Select older turns.** The engine estimates tokens from character counts. By default it starts considering new cuts at 20,000 tokens and protects the latest user message and three complete tool rounds. Cloud mode usually waits for 8,000 eligible tokens and relaxes that threshold at 48,000 total tokens. It processes eligible long reads oldest first, adding up to three cards per request. Responses requests with `previous_response_id` pass through unchanged.
-2. **Build excerpts.** The engine keeps short results when possible. For longer output it typically keeps the first two and last six meaningful lines, plus up to two middle lines matching identifiers in the current question. Successful results over 32,000 estimated tokens may become a reference alone. If important failure diagnostics cannot fit, the engine skips that cut.
+1. **Measure pressure after replay.** The default floor is 20,000 tokens. Ordinary pruning uses the smaller of model capacity and 160,000 tokens. At 40% of this budget only low-value results above 32,000 tokens qualify. At 60% ordinary batches must save 8,000 tokens after card costs and aim for 55% of the budget. High pressure starts at 75% of actual capacity, targets 55% of capacity, and re-arms at 75%. A spike from ordinary to 85% can shorten the ten-round cooldown to two rounds. Sustained high pressure still observes cooldown. High-pressure batches require the smaller of 8,000 tokens and 5% of capacity, with a floor of 1,000. Each batch adds at most three cards. Stateful Responses requests pass through.
+2. **Preserve evidence.** The four active bands keep 15, 10, 8 and 5 completed tool rounds respectively. A larger `keepRounds` raises this floor. Recognized failures, edits, agent reports, recalls and active files are protected. Prefer exact duplicate reads, stale listings and successful logs. Excerpts keep the first two and last six useful lines plus up to two relevant lines, declarations or test totals. For ambiguous diagnostic matches in successful output, keep the matching lines with two lines on either side or leave the round intact. Avoid repeating calls already shown in single-result headers. Very large low-value results without diagnostic matches may become references.
 3. **Verify the backup.** Before replacing text, the engine writes a local copy, reads it back, and checks its SHA-256 hash. Backups contain parsed text and may omit attachments or other parts of the original request. The default quota is 256 MiB. Rotation protects active records. Query a backup with `live_compact_recall(ref_id, pattern?, start_line?, limit?)`.
 4. **Reuse the prefix.** On later requests, the engine matches fingerprints of the replaced range and its predecessor, then replays matching cards byte for byte. New cuts follow the last card. A cut can still invalidate the cached suffix, so both cache pricing and misses affect cost.
+
+Use `--context-window N` with `run` or `start` to override capacity. The main engine uses configuration, request metadata, the adaptive pricing catalog, then a 128,000 fallback. Proxy and SDK settings include `contextWindow`, `cooldownSteps`, `batchMinSavings` and `continuity`. Set `LIVE_COMPACT_CONTINUITY=false` for the old selection policy. The single-result AGY hook only applies evidence protection. Keep host compaction enabled since protected evidence can exceed the available space. See the [offline replay](docs/CONTINUITY_REPLAY.md). Earlier cost studies used a different policy.
 
 ## Adaptive mode for Codex
 
@@ -91,7 +93,7 @@ The same options work with `start`.
 | `--cache-read-ratio` | `LIVE_COMPACT_CACHE_READ_RATIO` | `cacheReadRatio` |
 | `--cache-payback-requests` | `LIVE_COMPACT_CACHE_PAYBACK_REQUESTS` | `cachePaybackRequests` |
 
-The ratio ranges from 0 to 1. The default payback window is six requests, including the current one. With adaptive mode off and no ratio set, the engine uses length thresholds.
+The ratio ranges from 0 to 1. The default payback window is six requests, including the current one. With adaptive mode off and no ratio set, the engine still uses window pressure.
 
 Let **S** be the estimated tokens saved by replacing the original text with a card, **W** the reusable tokens from the cut through the end of the previous request, **r** the price ratio, and **N** the payback window. The first cut must satisfy this condition.
 

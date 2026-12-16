@@ -23,7 +23,7 @@ npx --yes live-compact@latest init
 
 安装器在当前用户目录下保存独立运行文件，备份 Codex 配置，启用本地代理和 MCP，注册登录自启并检查服务是否健康。首次安装默认使用 `127.0.0.1:3426`，占用时自动选择可用端口。请求会经本机代理转到原上游，摘录和备份可能包含敏感日志。重复执行安装命令可更新运行文件。仅安装 npm 依赖不会更改客户端。
 
-**离线安装**：下载 [v1.0.2 单文件安装器](https://github.com/pgccc/live-compact/releases/download/v1.0.2/live-compact.mjs) 后执行 `node live-compact.mjs`。完成后可以删除下载的文件，保留 Node.js 和用户目录下的运行文件。
+**离线安装**：下载 [v1.1.2 单文件安装器](https://github.com/pgccc/live-compact/releases/download/v1.1.2/live-compact.mjs) 后执行 `node live-compact.mjs`。完成后可以删除下载的文件，保留 Node.js 和用户目录下的运行文件。
 
 | 需要时使用 | 命令 |
 |---|---|
@@ -46,10 +46,14 @@ npx --yes live-compact@latest run codex
 
 这是**有损的上下文改写**。代理解析发给模型的历史消息，将部分旧工具轮换成摘录卡。模型当轮只能看到改写后的请求。Codex 自适应模式会按问题补回相关原文，也可以通过 MCP 或命令行查备份。HTTP 层的 gzip、zstd 解压只用于读取请求体。
 
-1. **选区间**。本地按字符粗估 token，默认达到 20,000 后才考虑新切点，保留最近 3 个完整工具轮和最新真实用户消息。云端通常等可选历史积累到 8,000，达到 48,000 时放宽批量门槛。符合条件的长读取从旧到新处理，每次请求最多新增 3 张卡。带 `previous_response_id` 的 Responses 请求直通。
-2. **摘录**。短输出尽量原样保留，普通长输出取前 2、后 6 个有效行。预算允许时再选最多 2 行匹配当前用户标识符的中段内容。单条成功输出超过 32,000 估算 token 时可只留引用。已识别的失败诊断放不下就放弃该次压缩。
+1. **按窗口压力选段**。默认至少达到 20,000 tokens。常规压缩按模型窗口和 160,000 tokens 中的较小值计算。达到基准 40% 时只处理超过 32,000 tokens 的低价值输出，达到 60% 时可合并历史，要求整批净节省至少 8,000 tokens，尽量降至基准的 55%。百万窗口下的两道门槛分别为 64,000 和 96,000。高压保护使用实际窗口的 75% 和 85%。高压批次尽量降至实际窗口的 55%，等占用再次达到 75% 后再触发。默认冷却 10 个完整工具轮，只有从常规压力突增到 85% 以上时可在至少 2 轮后提前触发。高压批次最低净收益取 8,000 与实际窗口 5% 中的较小值，至少 1,000。每批最多 3 张卡。带 `previous_response_id` 的 Responses 请求直通。
+2. **保留证据**。上述四个可触发区间分别保护最近 15、10、8、5 个完整工具轮，`keepRounds` 可以提高下限。跳过已识别的失败、修改、子智能体结果、召回、附件和仍在使用的源码。优先处理旧任务、同路径同内容的重复读取、搜索列表和成功日志。长输出通常保留前 2、后 6 个有效行，额外摘录至多 2 行任务标识符、声明或测试汇总。成功输出中出现疑似诊断词时，保留命中行和前后各两行，超过预算则保留该轮。单项工具的名称、编号和命令已在摘录中出现时不再重复列出。没有诊断上下文的超大低价值输出可能只保留引用。
 3. **备份与回查**。将原文写入本地备份，读回并验证 SHA-256 后才提交。备份是协议解析出的文本，可能含敏感日志和推理摘要，不保证还原原始请求或附件。默认限额 256 MiB，轮转时保护活跃记录。可用 `live_compact_recall(ref_id, pattern?, start_line?, limit?)` 查询。
 4. **缓存**。后续请求用前驱和区间指纹匹配旧卡，匹配时原样重放。新切点只放在最后一张卡右侧，减少前缀变化。新卡之后的内容仍可能需要重新计算，实际费用要结合缓存价和未命中量评估。
+
+`run` 和 `start` 可用 `--context-window N` 指定窗口。主包优先采用显式配置、请求元数据或自适应网关价目表中的窗口，未知时按 128,000 估算。代理配置和 SDK 支持 `contextWindow`、`cooldownSteps`、`batchMinSavings`，环境变量分别为 `LIVE_COMPACT_CONTEXT_WINDOW`、`LIVE_COMPACT_COOLDOWN_STEPS`、`LIVE_COMPACT_BATCH_MIN_SAVINGS`。设置 `continuity: false` 或 `LIVE_COMPACT_CONTINUITY=false` 可恢复旧的选段策略。AGY 单次入口钩子只做证据保护，没有完整历史来计算窗口压力。
+
+保护范围、单批上限和成本判断可能使压缩无法降至目标。保留宿主原生压缩。详见[实际会话回放和输入量变化](docs/CONTINUITY_REPLAY.md)。下方旧版成本实验不能直接外推到当前策略。
 
 ## Codex 默认自适应
 
@@ -78,7 +82,7 @@ live-compact run codex --no-mcp
 node dist/cli.js run codex --cache-read-ratio 0.02 --cache-payback-requests 6
 ```
 
-`start` 支持相同参数。也可以设置 `LIVE_COMPACT_CACHE_READ_RATIO` 和 `LIVE_COMPACT_CACHE_PAYBACK_REQUESTS`，或在代理配置及 Magpie 选项中设置 `cacheReadRatio`、`cachePaybackRequests`。价格比范围为 0 到 1，关闭自适应且不指定价格比时沿用按长度切分的策略。回收窗口默认为 6 次请求，包含当前请求。
+`start` 支持相同参数。也可以设置 `LIVE_COMPACT_CACHE_READ_RATIO` 和 `LIVE_COMPACT_CACHE_PAYBACK_REQUESTS`，或在代理配置及 Magpie 选项中设置 `cacheReadRatio`、`cachePaybackRequests`。价格比范围为 0 到 1，关闭自适应且不指定价格比时仍按窗口压力选段。回收窗口默认为 6 次请求，包含当前请求。
 
 新切点会让原本缓存命中的一段历史失效。设 S 为原文减去卡片的估算 token 数，W 为从切点到上次请求末尾的可复用 token 数，r 为价格比，N 为回收窗口。仅当 `S × (1 + (N − 1) × r) > W × (1 − r)` 时才会提交第一次切割。后面的切点已经位于失效区间内，不重复收费。重放旧卡不受影响。若重启或无法验证历史前缀，则按整个后缀可能已缓存计算。
 

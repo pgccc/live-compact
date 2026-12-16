@@ -53,6 +53,7 @@ describe("Magpie Hook Adapter", () => {
         caller: { agent: "claude", name: "Claude Code" },
         options: {
           shadowDir: dir,
+          continuity: false,
           minTokens: 1500,
           chunkMin: 400,
           keepRounds: 3,
@@ -225,6 +226,7 @@ describe("Standalone HTTP/SSE Reverse Proxy", () => {
       anthropicUpstream: `http://127.0.0.1:${upPort}`,
       compactOptions: {
         shadowDir: dir,
+        continuity: false,
         minTokens: 1500,
         chunkMin: 400,
         keepRounds: 3,

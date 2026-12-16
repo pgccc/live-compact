@@ -1,6 +1,6 @@
 {
   "name": "live-compact",
-  "version": "1.0.2",
+  "version": "1.1.2",
   "description": "Prefix-cache-preserving Live Compact for Codex, Codex Desktop, Claude Code, Claude Desktop, Antigravity (AGY), and Magpie.",
   "license": "MIT",
   "type": "module",
@@ -24,6 +24,7 @@
     "agy-plugin/",
     "README.md",
     "README.en.md",
+    "docs/CONTINUITY_REPLAY.md",
     "docs/BENCHMARK.md",
     "docs/CODEX_AB.md",
     "docs/codex-ab.csv",
@@ -33,6 +34,7 @@
     "docs/adaptive-short.csv",
     "docs/adaptive-long.csv",
     "LICENSE",
+    "scripts/replay-dsh.mjs",
     "scripts/bench.mjs",
     "scripts/codex-ab.mjs",
     "scripts/long-case.mjs",
@@ -48,7 +50,6 @@
       "chunkMin": 1000,
       "chunkMax": 32000,
       "pointerTokens": 32000,
-      "stopTokens": 650000,
       "maxCutsPerTurn": 3,
       "engine": "auto",
       "shadowMaxMb": 256
@@ -68,6 +69,7 @@
     "build:dsh": "node scripts/build-dsh.mjs",
     "pack:dsh": "npm run build:dsh && npm pack ./packages/dsh-live-compact-pro --pack-destination .build/dsh",
     "market:dsh": "npm run pack:dsh && node scripts/dsh-market.mjs",
+    "replay:dsh": "npm run build && node scripts/replay-dsh.mjs",
     "test:dsh": "npm run pack:dsh && node scripts/test-dsh.mjs"
   },
   "engines": {

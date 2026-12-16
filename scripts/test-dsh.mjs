@@ -15,6 +15,7 @@ const { server: market, url, pkg } = await serveMarket();
 const home = await mkdtemp(join(tmpdir(), "live-compact-dsh-"));
 const dshHome = join(home, ".dsh");
 const requests = [];
+let readLimit = 7;
 let ref, recalled = false, resumed = false, readAfterResume = false;
 
 function reply(res, tool, input) {
@@ -56,7 +57,7 @@ const server = createServer(async (req, res) => {
     ref = match[1];
     return reply(res, "live_compact_recall", { ref_id: ref, pattern: "HIDDEN_VALUE_0" });
   }
-  if (requests.length > 7) return reply(res);
+  if (requests.length > readLimit) return reply(res);
   return reply(res, "read", { file_path: join(home, "sample" + (requests.length - 1) + ".txt") });
 });
 await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -75,7 +76,7 @@ async function cli(...args) {
   return stdout;
 }
 try {
-  for (let i = 0; i < 7; i++) {
+  for (let i = 0; i < 12; i++) {
     await writeFile(join(home, "sample" + i + ".txt"), Array.from({length: 800}, (_, j) =>
       j === 400 ? "HIDDEN_VALUE_" + i : "file " + i + " line " + j + " abcdefghijklmnopqrstuvwxyz").join("\n"));
   }
@@ -123,6 +124,31 @@ try {
       });
     }
   `);
+  await cli("headless", "--patch", patch, "Read local files with the normal window.");
+  assert.equal(requests.length,8);
+  assert.ok(!ref, "default route compacted at low pressure");
+  requests.length = 0;
+  // At ~110k tokens in a million-token window, a 9k old result qualifies while
+  // ten recent results must still be available verbatim. Exercise the actual pre-step gate.
+  readLimit = 12;
+  const normal = JSON.parse(await readFile(patch, "utf8"));
+  const largeWindow = join(home, "large-window.json");
+  await writeFile(largeWindow, JSON.stringify([...normal, {id: pkg.name, config: {contextWindow: 1000000}}]));
+  await cli("headless", "--patch", largeWindow, "Check ordinary compaction.");
+  assert.ok(ref && recalled);
+  const ordinary = requests.findIndex(req => JSON.stringify(req.messages).includes(ref));
+  assert.equal(ordinary, 11);
+  for (let i = 1; i <= 10; i++) assert.ok(JSON.stringify(requests[ordinary].messages).includes("HIDDEN_VALUE_"+i));
+  const priorCuts = JSON.parse(await readFile(join(dshHome, pkg.name, "stats.json"))).totalNewCuts;
+  assert.equal(priorCuts, 1);
+  requests.length = 0;
+  ref = undefined;
+  recalled = false;
+  readLimit = 7;
+  // Force emergency pressure with the loopback fixture, independent of provider defaults.
+  const testPatch = JSON.parse(await readFile(patch, "utf8"));
+  testPatch.push({ id: pkg.name, config: { contextWindow: 32000, cooldownSteps: 3 } });
+  await writeFile(patch, JSON.stringify(testPatch));
   const answer = await cli("headless", "--patch", patch, "--json", "Use the provided local sample files.");
   assert.ok(answer.includes("TEST_OK"), answer.slice(-600));
   assert.ok(requests[0].tools.some(t => t.name === "live_compact_recall"));
@@ -130,13 +156,13 @@ try {
   assert.ok(recalled, "recall failed");
   const firstCard = requests.find(r => JSON.stringify(r.messages).includes(ref));
   assert.ok(!JSON.stringify(firstCard.messages).includes("HIDDEN_VALUE_0"));
-  for (const n of [1, 2, 3]) assert.ok(JSON.stringify(firstCard.messages).includes("HIDDEN_VALUE_" + n));
+  for (const n of [1, 2, 3, 4, 5]) assert.ok(JSON.stringify(firstCard.messages).includes("HIDDEN_VALUE_" + n));
   const stats = JSON.parse(await readFile(join(dshHome, pkg.name, "stats.json")));
   const currentRefs = () => new Set(Array.from(JSON.stringify(requests.at(-1).messages)
     .matchAll(/引用编号: (dsh_[a-z0-9]+_[a-f0-9]+)/g), m => m[1]));
   const refs = currentRefs();
-  assert.ok(refs.size >= 2, "no second checkpoint after rebuilding the system prompt");
-  assert.ok(stats.totalNewCuts === refs.size && stats.totalSavedTokens > 0 && stats.totalCacheReadTokens > 0);
+  assert.equal(refs.size, 1, "sustained emergency pressure bypassed cooldown");
+  assert.ok(stats.totalNewCuts === priorCuts + refs.size && stats.totalSavedTokens > 0 && stats.totalCacheReadTokens > 0);
   console.log("cuts", stats.totalNewCuts, "saved", stats.totalSavedTokens, "recall OK");
   const sessionId = answer.match(/session-[a-f0-9-]+/)?.[0];
   assert.ok(sessionId, answer.slice(0, 300));
@@ -151,7 +177,7 @@ try {
         if (!agent.session.surface.systemNodes.some(n => n.isEmpty)) throw new Error("Missing empty system node");
         const command = ctx.commands.find(agent, "live-compact");
         const stats = await command.handler({ agent });
-        if (!stats.text.includes("${stats.totalSavedTokens}") || !ctx.commands.find(agent, "compact")) {
+        if (!stats.text.includes("${stats.totalSavedTokens}") || !stats.text.includes("本机累计") || !ctx.commands.find(agent, "compact")) {
           throw new Error("Missing statistics or native compact command");
         }
         return next();
@@ -160,6 +186,8 @@ try {
   `);
   readAfterResume = true;
   await cli("headless", "--patch", patch, "--session-id", sessionId, "Continue.");
+  assert.equal(JSON.stringify(requests.at(-2).messages).match(/引用编号: dsh_/g)?.length, 1,
+    "resume must not reset the previous batch cooldown");
   const resumedRefs = currentRefs();
   for (const id of refs) assert.ok(resumedRefs.has(id));
   assert.ok(resumedRefs.size > refs.size, "no new checkpoint after resume");

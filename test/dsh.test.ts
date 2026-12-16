@@ -12,7 +12,7 @@ function fixture() {
   const messages: Message[] = [
     { id: "u", role: "user", source: { kind: "user" }, content: [{ type: "text", text: "Find errors" }] },
   ];
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < 6; i++) {
     messages.push({
       role: "assistant", id: "a" + i, source: { kind: "model" },
       content: [
@@ -36,7 +36,7 @@ function setup(t: import("node:test").TestContext, options = {}) {
   t.after(() => rmSync(shadowDir, { recursive: true, force: true }));
   const engine = new DshCompact({ shadowDir, ...options });
   const { messages, nodes } = fixture();
-  const prepare = () => engine.prepare("s1", route, messages, nodes, 40000, () => 300);
+  const prepare = () => engine.prepareBatch("s1", route, messages, nodes, 60000, () => 300, {contextWindow: 65000})[0];
   return { shadowDir, engine, messages, nodes, prepare };
 }
 
@@ -77,7 +77,7 @@ test("DSH preserves cleared prompt slots without shifting tool pairs or cutting 
     const aligned = alignDshMessages(messages, nodes, {
       nodes: nodes.map(n => n.seq), systemNodes: [76, 81].map(seq => ({ seq, isEmpty: true })),
     });
-    return engine.prepare("s1", route, aligned, nodes, 40000, () => 300);
+    return engine.prepareBatch("s1", route, aligned, nodes, 60000, () => 300, {contextWindow: 65000})[0];
   };
   const cut = plan()!;
   assert.deepEqual(cut.shadowedSeqs, [4, 7]);

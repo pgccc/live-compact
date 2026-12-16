@@ -17,7 +17,9 @@ export function parseCatalog(raw: unknown): Map<string, ModelPrices> {
     const output = price(item.pricing?.completion);
     if (!input || cached === undefined || cached > input || output === undefined ||
         !Number.isFinite(output / input)) continue;
-    result.set(item.id, {input, cached, output});
+    const contextWindow = price(item.context_length ?? item.context_window ?? item.contextWindow);
+    result.set(item.id, {input, cached, output,
+      ...(contextWindow && Number.isSafeInteger(contextWindow) ? {contextWindow} : {})});
   }
   return result;
 }

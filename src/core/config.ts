@@ -4,12 +4,15 @@ import type { EngineMode, LiveCompactConfig } from "./types.js";
 
 export const DEFAULT_CONFIG: LiveCompactConfig = {
   enabled: true,
+  continuity: true,
+  cooldownSteps: 10,
+  batchMinSavings: 8_000,
   minTokens: 20_000,
   chunkMin: 1_000,
   chunkMax: 32_000,
   pointerTokens: 32_000,
   keepRounds: 3,
-  stopTokens: 650_000,
+  stopTokens: Number.MAX_SAFE_INTEGER,
   urgentTokens: 48_000,
   maxCutsPerTurn: 3,
   cachePaybackRequests: 6,
@@ -82,6 +85,10 @@ function parseAgents(value: unknown): string[] | undefined {
 
 export interface PartialConfigInput {
   enabled?: unknown;
+  continuity?: unknown;
+  contextWindow?: unknown;
+  cooldownSteps?: unknown;
+  batchMinSavings?: unknown;
   agents?: unknown;
   minTokens?: unknown;
   chunkMin?: unknown;
@@ -112,6 +119,7 @@ export function resolveConfig(
   explicit: PartialConfigInput = {},
   env: NodeJS.ProcessEnv = process.env,
 ): LiveCompactConfig {
+  const continuity = parseBool(explicit.continuity) ?? parseBool(env.LIVE_COMPACT_CONTINUITY) ?? DEFAULT_CONFIG.continuity;
   const envEnabled = parseBool(env.LIVE_COMPACT_ENABLED);
   const explicitEnabled = parseBool(explicit.enabled);
 
@@ -154,6 +162,10 @@ export function resolveConfig(
   );
 
   return {
+    continuity,
+    contextWindow: parsePositiveInt(explicit.contextWindow ?? env.LIVE_COMPACT_CONTEXT_WINDOW),
+    cooldownSteps: parsePositiveInt(explicit.cooldownSteps ?? env.LIVE_COMPACT_COOLDOWN_STEPS) ?? DEFAULT_CONFIG.cooldownSteps,
+    batchMinSavings: parsePositiveInt(explicit.batchMinSavings ?? env.LIVE_COMPACT_BATCH_MIN_SAVINGS) ?? DEFAULT_CONFIG.batchMinSavings,
     enabled: explicitEnabled ?? envEnabled ?? DEFAULT_CONFIG.enabled,
     agents: parseAgents(explicit.agents) ?? parseAgents(env.LIVE_COMPACT_AGENTS),
     minTokens:
@@ -170,7 +182,7 @@ export function resolveConfig(
     stopTokens:
       parsePositiveInt(explicit.stopTokens) ??
       parsePositiveInt(env.LIVE_COMPACT_STOP_TOKENS) ??
-      DEFAULT_CONFIG.stopTokens,
+      (continuity ? DEFAULT_CONFIG.stopTokens : 650_000),
     urgentTokens:
       parsePositiveInt(explicit.urgentTokens) ??
       parsePositiveInt(env.LIVE_COMPACT_URGENT_TOKENS) ??

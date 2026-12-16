@@ -8,7 +8,7 @@ import { LiveCompactEngine } from "../src/core/engine.js";
 function fixture(t: TestContext, maxCutsPerTurn = 3) {
   const shadowDir = mkdtempSync(join(tmpdir(), "live-compact-evidence-"));
   t.after(() => rmSync(shadowDir, { recursive: true, force: true }));
-  const engine = new LiveCompactEngine({ shadowDir, engine: "cloud", maxCutsPerTurn }, {});
+  const engine = new LiveCompactEngine({ continuity: false, shadowDir, engine: "cloud", maxCutsPerTurn }, {});
   const input: Record<string, unknown>[] = [{ role: "user", content: "请检查 billingRegion 的取值" }];
   for (let i = 0; i < 6; i++) {
     const call_id = "r" + i;

@@ -157,8 +157,9 @@ Proxy options (for \`start\`):
   --openai-upstream <url>             Upstream for /v1/responses, /backend-api/codex/responses, /v1/chat/completions
   --gemini-upstream <url>             Upstream for Gemini :generateContent / :streamGenerateContent
   --agents <csv>                      Compact only these agents (empty: all agents)
+  --context-window <num>              Override model context capacity (fallback: 128000)
   --min-tokens <num>                  Minimum context tokens to start cutting (default: 20000)
-  --keep-rounds <num>                 Recent completed tool rounds kept verbatim (default: 3)
+  --keep-rounds <num>                 Minimum recent tool rounds (dynamic protection: 5–15)
   --no-adaptive                       Disable automatic Responses pricing and cache feedback
   --auto-recall                       Insert matching historical tool evidence on Responses turns
   --output-price-ratio <number>       Output / uncached input price (default: 4)
@@ -194,6 +195,7 @@ async function cmdRun(rest: string[]): Promise<void> {
 
   let noMcp = false;
   let upstreamOverride: string | undefined;
+  let contextWindow: number | undefined;
   let minTokens: number | undefined;
   let keepRounds: number | undefined;
   let adaptive: boolean | undefined;
@@ -215,6 +217,8 @@ async function cmdRun(rest: string[]): Promise<void> {
       noMcp = true;
     } else if (tok === "--upstream" && rest[i + 1]) {
       upstreamOverride = rest[++i];
+    } else if (tok === "--context-window" && rest[i + 1]) {
+      contextWindow = Number(rest[++i]);
     } else if (tok === "--min-tokens" && rest[i + 1]) {
       minTokens = Number(rest[++i]);
     } else if (tok === "--keep-rounds" && rest[i + 1]) {
@@ -248,7 +252,7 @@ async function cmdRun(rest: string[]): Promise<void> {
       cliEntryPath: cliEntryPath(),
       noMcp,
       upstreamOverride,
-      compactOptions: { minTokens, keepRounds, engine, adaptive, cacheReadRatio, cachePaybackRequests, autoRecall, outputPriceRatio, recallOutputTokens },
+      compactOptions: { contextWindow, minTokens, keepRounds, engine, adaptive, cacheReadRatio, cachePaybackRequests, autoRecall, outputPriceRatio, recallOutputTokens },
     });
     process.exit(code);
   } catch (error) {
@@ -611,6 +615,10 @@ async function cmdStart(flags: Record<string, string | boolean>): Promise<void> 
     geminiUpstream,
     compactOptions: {
       agents: typeof flags.agents === "string" ? flags.agents : fileCfg?.agents,
+      continuity: fileCfg?.continuity,
+      batchMinSavings: fileCfg?.batchMinSavings,
+      cooldownSteps: fileCfg?.cooldownSteps,
+      contextWindow: flags["context-window"] ?? fileCfg?.contextWindow,
       minTokens:
         typeof flags["min-tokens"] === "string" ? Number(flags["min-tokens"]) : fileCfg?.minTokens,
       keepRounds:

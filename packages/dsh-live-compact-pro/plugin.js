@@ -5,11 +5,16 @@ import z from "@deepseek-ai/schemastery";
 import { createUserMessage } from "@deepseek-ai/dsh-llm";
 import { compactCheckpointSource, toolPairingBalancedBefore, toolPairingBalancedAfter } from "@deepseek-ai/dsh-compaction";
 import { defineTool } from "@deepseek-ai/dsh-tools";
+import { DEFAULT_CONFIG } from "../../src/core/config.ts";
+import { pressure } from "../../src/core/continuity.ts";
 import { alignDshMessages, DshCompact } from "../../src/adapters/dsh.ts";
 
 export const name = "dsh-live-compact-pro";
 export const inject = ["tools", "commands", "tokenMeter"];
 export const Config = z.object({
+  contextWindow: z.number().step(1).min(1000),
+  cooldownSteps: z.number().step(1).min(1).default(DEFAULT_CONFIG.cooldownSteps),
+  batchMinSavings: z.number().step(1).min(1).default(DEFAULT_CONFIG.batchMinSavings),
   minTokens: z.number().step(1).min(1000).default(20000),
   keepRounds: z.number().step(1).min(1).default(3),
   maxCutsPerTurn: z.number().step(1).min(1).max(8).default(3),
@@ -40,7 +45,7 @@ function commit(session, turn, cut, compactionId) {
   try {
     const summary = session.append("compaction/summary", {
       compactionId, summary: message.content, shadowedRange: { start, end },
-      shadowedSeqs, shadowedTokenCount, provider: name, model: "local-extract",
+      shadowedSeqs, shadowedTokenCount, provider: name, model: cut.highWater ? "local-extract-high" : "local-extract",
     });
     session.append("user/message", message, {
       surfaceOp: { op: "replace", startSeq: start, endSeq: end },
@@ -58,11 +63,16 @@ export function apply(ctx, config) {
   });
   const cutSinceReply = new WeakSet();
   const busy = new WeakSet();
-  const checked = new WeakSet();
+  const states = new WeakMap();
+  // Rolling batch rate for the current session, independent of accumulated old-version stats.
+  const recentSteps = new WeakMap();
   ctx.on("session/event", (session, event) => {
     if (event.type === "compaction/start") busy.add(session);
     if (event.type === "compaction/end") busy.delete(session);
+    if (event.type === "compaction/summary" && event.data.provider !== name) states.delete(session);
     if (event.type !== "assistant/message") return;
+    const state = states.get(session);
+    if (state) state.elapsed++;
     const cut = cutSinceReply.delete(session);
     if (event.data.usage) compact.observe(session.id, event.data.message.source, event.data.usage, cut);
   });
@@ -75,29 +85,52 @@ export function apply(ctx, config) {
     let savedTokens = 0, newCuts = 0;
     const started = performance.now();
     try {
-      while (newCuts < compact.config.maxCutsPerTurn && !signal.aborted && !busy.has(session)) {
-        const { nodes, totalTokens, logRevision } = ctx.tokenMeter.measure(session);
-        if (totalTokens < compact.config.minTokens) break;
-        // A resumed session can have a durable lock from a previous process.
-        if (!checked.has(session)) {
+      const { nodes, totalTokens, logRevision } = ctx.tokenMeter.measure(session);
+      const previous = session.requestContext();
+      const contextWindow = compact.config.contextWindow ??
+        (previous?.provider === modelSelection.provider && previous.model === modelSelection.model
+          ? previous.contextWindow : undefined);
+      // On the first request after a model switch, wait for the route's own capacity.
+      let state = states.get(session);
+      if (contextWindow && pressure(compact.config, totalTokens, contextWindow, state?.elapsed, state?.highWater)) {
+        if (!state) {
           const events = await session.readEvents(0, logRevision);
-          if (session.seq !== logRevision || signal.aborted) break;
+          if (session.seq !== logRevision || signal.aborted) return decision;
           const last = events.findLast(e => e.type === "compaction/start" || e.type === "compaction/end"
             || e.type === "session/end-seed");
           if (last?.type === "compaction/start") busy.add(session);
-          checked.add(session);
-          if (busy.has(session)) break;
+          const visible = new Set(session.surface.nodes);
+          const sources = new Set(events.filter(e => visible.has(e.seq) && e.type === "user/message")
+            .flatMap(e => e.sourceEventSeqs ?? []));
+          const summary = events.findLast(e => e.type === "compaction/summary" &&
+            e.data.provider === name && sources.has(e.seq));
+          state = {
+            elapsed: summary ? events.filter(e => e.seq > summary.seq && e.type === "assistant/message").length : Infinity,
+            highWater: summary?.data.model === "local-extract-high",
+          };
+          states.set(session, state);
         }
-        const id = randomUUID();
+        if (busy.has(session)) return decision;
         const messages = alignDshMessages(session.deriveMessages(), nodes, session.surface);
-        const cut = compact.prepare(session.id, modelSelection, messages, nodes,
-          totalTokens, text => ctx.tokenMeter.estimateMessage(checkpoint(id, text)), newCuts > 0);
-        if (!cut || signal.aborted || session.seq !== logRevision) break;
-        commit(session, turn, cut, id);
-        cutSinceReply.add(session);
-        newCuts++;
-        savedTokens += cut.saved;
+        const pending = decision.messages?.findLast(m => m.source?.kind === "user");
+        const pendingTask = Array.isArray(pending?.content) ? pending.content.filter(b => b.type === "text").map(b => b.text).join("\n") : undefined;
+        const cuts = compact.prepareBatch(session.id, modelSelection, messages, nodes, totalTokens,
+          text => ctx.tokenMeter.estimateMessage(checkpoint("estimate", text)), { ...state, contextWindow, pendingTask });
+        if (session.seq !== logRevision) return decision;
+        for (const cut of cuts) {
+          if (signal.aborted || busy.has(session)) break;
+          commit(session, turn, cut, randomUUID());
+          state.elapsed = 0;
+          state.highWater = cut.highWater;
+          cutSinceReply.add(session);
+          newCuts++;
+          savedTokens += cut.saved;
+        }
       }
+      const recent = recentSteps.get(session) ?? [];
+      recent.push(newCuts > 0);
+      if (recent.length > 100) recent.shift();
+      recentSteps.set(session, recent);
       compact.store.recordRequestStats({
         agent: "dsh", modified: newCuts > 0, newCuts, replayedCuts: 0, savedTokens,
         compactMs: performance.now() - started,
@@ -124,12 +157,20 @@ export function apply(ctx, config) {
   }));
   ctx.commands.register({
     definitionId: name, name: "live-compact", description: "查看 Live Compact 本机累计压缩与缓存统计",
-    async handler() {
+    async handler({ agent } = {}) {
+      const recent = recentSteps.get(agent?.session);
+      const batches = recent?.filter(Boolean).length ?? 0;
+      const local = recent?.length
+        ? "本会话最近 " + recent.length + " 步触发 " + batches + " 批（" +
+          (100 * batches / recent.length).toFixed(1) + "%）。"
+        : "本次加载后暂无会话数据。";
       const s = compact.store.readStats();
       const hit = s.totalInputTokens ? (100 * s.totalCacheReadTokens / s.totalInputTokens).toFixed(1) + "%" : "暂无数据";
-      return { kind: "success", text: "Live Compact · " + s.totalNewCuts + " 次压缩，估算减少 " +
-        s.totalSavedTokens + " tokens，缓存读取占比 " + hit + "。触发阈值 " +
-        compact.config.minTokens + " tokens，保留最近 " + compact.config.keepRounds + " 个工具轮。" };
+      const frequency = s.totalRequests ? (100 * s.modifiedRequests / s.totalRequests).toFixed(1) + "%" : "暂无数据";
+      return { kind: "success", text: "Live Compact · " + local + "本机累计 " + s.modifiedRequests + " 批，" + s.totalNewCuts +
+        " 张卡，累计触发率 " + frequency + "，估算减少 " +
+        s.totalSavedTokens + " tokens，缓存读取占比 " + hit + "。最低门槛 " +
+        compact.config.minTokens + " tokens，按窗口压力保护最近至少 " + Math.max(5, compact.config.keepRounds) + " 轮，常规冷却 " + compact.config.cooldownSteps + " 步。" };
     },
   });
 }

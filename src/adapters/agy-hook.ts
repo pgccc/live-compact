@@ -20,6 +20,7 @@
 import { closeSync, existsSync, fstatSync, openSync, readSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { resolveConfig, type PartialConfigInput } from "../core/config.js";
+import { protectedEvidence } from "../core/continuity.js";
 import { buildSingleToolIngressCard } from "../core/plan.js";
 import { generateRefId, ShadowStore } from "../core/shadow.js";
 import { estimateTextTokens } from "../core/tokens.js";
@@ -176,6 +177,7 @@ export function processAgyPostToolUse(
 
   const refId = generateRefId("agy");
   const command = extractCommandArg(input.toolCall?.args);
+  if (cfg.continuity && protectedEvidence(toolName, command ?? "", output)) return {};
   const card = buildSingleToolIngressCard({
     toolName,
     command,

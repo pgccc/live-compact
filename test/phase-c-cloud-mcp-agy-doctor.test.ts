@@ -93,7 +93,7 @@ it("batches ordinary cuts and long reads using only history before kept rounds",
 it("makes fewer new cuts over successive cloud turns than local turns", (t) => {
   const dir = fixtureDir(t);
   const compare = (mode: "auto" | "local") => {
-    const engine = new LiveCompactEngine({ shadowDir: join(dir, mode), engine: mode, minTokens: 1 }, {});
+    const engine = new LiveCompactEngine({ continuity: false, shadowDir: join(dir, mode), engine: mode, minTokens: 1 }, {});
     return [4, 5, 6, 7, 8].map((rounds) => {
       const body = chatHistory(rounds, "run_command");
       return engine.processRequest(body, {

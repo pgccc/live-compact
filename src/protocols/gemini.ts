@@ -122,6 +122,8 @@ export const geminiAdapter: ProtocolAdapter = {
 
       return {
         wireIndex: idx,
+        hasAttachment: parts.some(p => !p.functionCall && !p.functionResponse && typeof p.text !== "string" ||
+          (p.functionResponse && "parts" in p.functionResponse)),
         role,
         isGenuineUserBoundary: role === "user" && hasUserText && !isCkpt,
         isCheckpoint: isCkpt,

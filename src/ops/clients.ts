@@ -46,6 +46,10 @@ export interface ProxyConfigFile {
   openaiUpstream?: string;
   geminiUpstream?: string;
   agents?: string[];
+  continuity?: boolean;
+  batchMinSavings?: number;
+  cooldownSteps?: number;
+  contextWindow?: number;
   minTokens?: number;
   keepRounds?: number;
   adaptive?: boolean;
@@ -211,6 +215,10 @@ export function readProxyConfig(path: string): ProxyConfigFile {
           geminiUpstream:
             typeof parsed.geminiUpstream === "string" ? parsed.geminiUpstream : undefined,
           agents: Array.isArray(parsed.agents) ? parsed.agents : undefined,
+          continuity: typeof parsed.continuity === "boolean" ? parsed.continuity : undefined,
+          batchMinSavings: typeof parsed.batchMinSavings === "number" ? parsed.batchMinSavings : undefined,
+          cooldownSteps: typeof parsed.cooldownSteps === "number" ? parsed.cooldownSteps : undefined,
+          contextWindow: typeof parsed.contextWindow === "number" ? parsed.contextWindow : undefined,
           minTokens: typeof parsed.minTokens === "number" ? parsed.minTokens : undefined,
           adaptive: typeof parsed.adaptive === "boolean" ? parsed.adaptive : undefined,
           autoRecall: typeof parsed.autoRecall === "boolean" ? parsed.autoRecall : undefined,
