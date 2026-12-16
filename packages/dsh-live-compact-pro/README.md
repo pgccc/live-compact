@@ -4,13 +4,13 @@
 
 ## 从 npm 安装
 
-桌面版打开「插件 → 添加插件」，输入 `dsh-live-compact-pro@0.1.0`，确认安装并启用。按提示重启后，在会话里输入 `/live-compact` 查看统计。
+桌面版打开「插件 → 添加插件」，输入 `dsh-live-compact-pro@0.1.1`，确认安装并启用。按提示重启后，在会话里输入 `/live-compact` 查看统计。
 
 网页版和无界面模式分别使用以下命令，选择正在使用的 profile 即可。
 
 ```sh
-dsh plugin --profile web add dsh-live-compact-pro@0.1.0
-dsh plugin --profile headless add dsh-live-compact-pro@0.1.0
+dsh plugin --profile web add dsh-live-compact-pro@0.1.1
+dsh plugin --profile headless add dsh-live-compact-pro@0.1.1
 ```
 
 ## 从源码构建和本机安装
@@ -24,7 +24,7 @@ npm run pack:dsh
 
 - **桌面版**　在「插件 → 添加插件」粘贴 `packages/dsh-live-compact-pro` 的绝对目录，确认安装并启用。请保留该目录和编译产物。桌面版通过应用管理自己的 profile。
 - **本机商店**　在仓库根目录运行 `npm run market:dsh`。在「插件 → 实验性插件」开启自定义插件市场，然后在「发现 → 添加索引源」粘贴 `http://127.0.0.1:3437/index.json`，搜索 Live Compact Pro，点击安装并确认。端口被占用时用 `PORT=3438 npm run market:dsh`。安装后可移除本地索引并按 Ctrl+C 关闭服务。重新从本地索引下载安装需重新启动服务。
-- **命令行**　在仓库根目录执行 `dsh plugin --profile headless add "$PWD/.build/dsh/dsh-live-compact-pro-0.1.0.tgz"`。网页版把 headless 换成 web。
+- **命令行**　在仓库根目录执行 `dsh plugin --profile headless add "$PWD/.build/dsh/dsh-live-compact-pro-0.1.1.tgz"`。网页版把 headless 换成 web。
 
 三种方式任选一种。按 DSH 提示重启或重新加载。建议先开新会话试用，避免与其他自动压缩插件同时使用。插件保留 DSH 自带的压力保护和 `/compact`。
 
@@ -61,6 +61,6 @@ npm run pack:dsh
 
 ## English quick start
 
-In Desktop, open **Plugins → Add plugin**, enter `dsh-live-compact-pro@0.1.0` and enable it. For the web profile, run `dsh plugin --profile web add dsh-live-compact-pro@0.1.0`. The following steps are only needed for a local build.
+In Desktop, open **Plugins → Add plugin**, enter `dsh-live-compact-pro@0.1.1` and enable it. For the web profile, run `dsh plugin --profile web add dsh-live-compact-pro@0.1.1`. The following steps are only needed for a local build.
 
 Run `npm ci` and `npm run pack:dsh` at the repository root. In Desktop, use **Plugins → Add plugin** with the absolute path to `packages/dsh-live-compact-pro`. For local Discover, run `npm run market:dsh` and add the printed index URL. Use `/live-compact` for statistics. Older tool results are replaced by persistent excerpts. Text backups under `$DSH_HOME/dsh-live-compact-pro` may contain sensitive logs. Uninstalling stops new replacements and removes the recall tool. Existing cards and backups remain.

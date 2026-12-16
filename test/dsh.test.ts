@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { DshCompact, dshItems } from "../src/adapters/dsh.js";
+import { alignDshMessages, DshCompact, dshItems } from "../src/adapters/dsh.js";
 
 const route = { provider: "deepseek-official", model: "deepseek-flash" };
 type Message = Parameters<typeof dshItems>[0][number];
@@ -67,6 +67,41 @@ test("DSH prevents cutting across native checkpoints, attachments or broken pair
   assert.throws(prepare, /surface changed/);
   nodes.splice(3, 0, { seq: 50, tokens: 15, heuristicTokens: 15 });
   assert.equal(prepare(), undefined);
+});
+
+test("DSH preserves cleared prompt slots without shifting tool pairs or cutting across a slot", t => {
+  const { engine, messages, nodes } = setup(t);
+  const empty = (seq: number) => ({ seq, tokens: 0, heuristicTokens: 0 });
+  nodes.splice(1, 0, empty(76), empty(81));
+  const plan = () => {
+    const aligned = alignDshMessages(messages, nodes, {
+      nodes: nodes.map(n => n.seq), systemNodes: [76, 81].map(seq => ({ seq, isEmpty: true })),
+    });
+    return engine.prepare("s1", route, aligned, nodes, 40000, () => 300);
+  };
+  const cut = plan()!;
+  assert.deepEqual(cut.shadowedSeqs, [4, 7]);
+  assert.equal(cut.shadowedTokenCount, 9298);
+  // Move the second placeholder between the call and its result.
+  nodes.splice(3, 0, ...nodes.splice(2, 1));
+  assert.equal(plan(), undefined);
+});
+
+test("DSH rejects unknown gaps, nonzero placeholders and reordered surface nodes", () => {
+  const { messages, nodes } = fixture();
+  const seqs = nodes.map(n => n.seq);
+  const check = (isEmpty: boolean) => alignDshMessages(messages, nodes, {
+    nodes: seqs, systemNodes: [{ seq: 76, isEmpty }],
+  });
+  assert.equal(check(false), messages);
+  seqs.reverse();
+  assert.throws(() => check(false), /surface changed/);
+  seqs.reverse();
+  seqs.push(76);
+  nodes.push({ seq: 76, tokens: 0, heuristicTokens: 0 });
+  assert.throws(() => check(false), /surface changed/);
+  nodes.at(-1)!.heuristicTokens = 1;
+  assert.throws(() => check(true), /surface changed/);
 });
 
 test("DSH rejects an unverifiable backup before returning a replacement", t => {

@@ -17,6 +17,32 @@ interface Message {
 }
 interface Route { provider: string; model: string }
 interface NodePrice { seq: number; tokens: number; heuristicTokens: number }
+interface Surface {
+  nodes: readonly number[];
+  systemNodes: readonly { seq: number; isEmpty: boolean }[];
+}
+
+/** DSH omits cleared system prompts from deriveMessages but still meters their slots. */
+export function alignDshMessages(messages: readonly Message[], nodes: readonly NodePrice[], surface: Surface): readonly Message[] {
+  const seqs = surface.nodes;
+  if (seqs.length !== nodes.length || nodes.some((n, i) => n.seq !== seqs[i])) {
+    throw new Error("DSH surface changed");
+  }
+  if (messages.length === nodes.length) return messages;
+  const empty = new Set(surface.systemNodes.filter(n => n.isEmpty).map(n => n.seq));
+  if (messages.length + empty.size !== nodes.length) throw new Error("DSH surface changed");
+  // Keep placeholders as pinned barriers so selection and commit share the same indices.
+  let index = 0;
+  return nodes.map(({ seq, tokens, heuristicTokens }) => {
+    if (empty.delete(seq)) {
+      if (tokens !== 0 || heuristicTokens !== 0) throw new Error("DSH surface changed");
+      return { id: `empty-system-${seq}`, role: "system", source: { kind: "system-prompt" }, content: [] };
+    }
+    const message = messages[index++];
+    if (!message) throw new Error("DSH surface changed");
+    return message;
+  });
+}
 
 function commandOf(raw: string | undefined): string | undefined {
   try {

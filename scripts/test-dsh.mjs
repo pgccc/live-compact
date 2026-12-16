@@ -15,7 +15,7 @@ const { server: market, url, pkg } = await serveMarket();
 const home = await mkdtemp(join(tmpdir(), "live-compact-dsh-"));
 const dshHome = join(home, ".dsh");
 const requests = [];
-let ref, recalled = false, resumed = false;
+let ref, recalled = false, resumed = false, readAfterResume = false;
 
 function reply(res, tool, input) {
   const events = [
@@ -43,6 +43,10 @@ const server = createServer(async (req, res) => {
   const messages = JSON.stringify(body.messages);
   const match = messages.match(/引用编号: (dsh_[a-z0-9]+_[a-f0-9]+)/);
   console.log("request", requests.length, "bytes", raw.length, "card", match?.[1] ?? "-", "tail", messages.slice(-90));
+  if (readAfterResume) {
+    readAfterResume = false;
+    return reply(res, "read", { file_path: join(home, "sample4.txt") });
+  }
   if (resumed) return reply(res);
   if (ref) {
     recalled = JSON.stringify(body.messages.at(-1)).includes("HIDDEN_VALUE_0");
@@ -107,7 +111,19 @@ try {
   requests.length = 0;
   resumed = false;
   assert.ok((await cli("headless", "--dump-config")).includes("name: " + pkg.name));
-  const answer = await cli("headless", "--json", "Use the provided local sample files.");
+  // Desktop can have multiple system prompt nodes. DSH clears the extra one
+  // when rebuilding the prompt after the first checkpoint.
+  await writeFile(probe, `
+    export const inject = ["systemPrompt"];
+    export function apply(ctx) {
+      let prompt = "Initial test prompt";
+      ctx.systemPrompt.section({ name: "test:dynamic", order: 900, text: () => prompt });
+      ctx.on("session/event", (_, event) => {
+        if (event.type === "tool/result") prompt = "Updated test prompt";
+      });
+    }
+  `);
+  const answer = await cli("headless", "--patch", patch, "--json", "Use the provided local sample files.");
   assert.ok(answer.includes("TEST_OK"), answer.slice(-600));
   assert.ok(requests[0].tools.some(t => t.name === "live_compact_recall"));
   assert.ok(ref, "no checkpoint reached the provider");
@@ -116,7 +132,11 @@ try {
   assert.ok(!JSON.stringify(firstCard.messages).includes("HIDDEN_VALUE_0"));
   for (const n of [1, 2, 3]) assert.ok(JSON.stringify(firstCard.messages).includes("HIDDEN_VALUE_" + n));
   const stats = JSON.parse(await readFile(join(dshHome, pkg.name, "stats.json")));
-  assert.ok(stats.totalNewCuts > 0 && stats.totalSavedTokens > 0 && stats.totalCacheReadTokens > 0);
+  const currentRefs = () => new Set(Array.from(JSON.stringify(requests.at(-1).messages)
+    .matchAll(/引用编号: (dsh_[a-z0-9]+_[a-f0-9]+)/g), m => m[1]));
+  const refs = currentRefs();
+  assert.ok(refs.size >= 2, "no second checkpoint after rebuilding the system prompt");
+  assert.ok(stats.totalNewCuts === refs.size && stats.totalSavedTokens > 0 && stats.totalCacheReadTokens > 0);
   console.log("cuts", stats.totalNewCuts, "saved", stats.totalSavedTokens, "recall OK");
   const sessionId = answer.match(/session-[a-f0-9-]+/)?.[0];
   assert.ok(sessionId, answer.slice(0, 300));
@@ -124,7 +144,11 @@ try {
   await writeFile(probe, `
     export const inject = ["commands"];
     export function apply(ctx) {
+      let checked = false;
       ctx.on("agent/pre-step", async ({agent}, next) => {
+        if (checked) return next();
+        checked = true;
+        if (!agent.session.surface.systemNodes.some(n => n.isEmpty)) throw new Error("Missing empty system node");
         const command = ctx.commands.find(agent, "live-compact");
         const stats = await command.handler({ agent });
         if (!stats.text.includes("${stats.totalSavedTokens}") || !ctx.commands.find(agent, "compact")) {
@@ -134,8 +158,12 @@ try {
       });
     }
   `);
+  readAfterResume = true;
   await cli("headless", "--patch", patch, "--session-id", sessionId, "Continue.");
-  assert.ok(JSON.stringify(requests.at(-1).messages).includes(ref));
+  const resumedRefs = currentRefs();
+  for (const id of refs) assert.ok(resumedRefs.has(id));
+  assert.ok(resumedRefs.size > refs.size, "no new checkpoint after resume");
+  console.log("cuts after resume", resumedRefs.size);
   await cli("plugin", "--profile", "headless", "remove", pkg.name);
   assert.ok(!(await cli("headless", "--dump-config")).includes("name: " + pkg.name));
   await cli("headless", "--session-id", sessionId, "Continue without the plugin.");

@@ -5,7 +5,7 @@ import z from "@deepseek-ai/schemastery";
 import { createUserMessage } from "@deepseek-ai/dsh-llm";
 import { compactCheckpointSource, toolPairingBalancedBefore, toolPairingBalancedAfter } from "@deepseek-ai/dsh-compaction";
 import { defineTool } from "@deepseek-ai/dsh-tools";
-import { DshCompact } from "../../src/adapters/dsh.ts";
+import { alignDshMessages, DshCompact } from "../../src/adapters/dsh.ts";
 
 export const name = "dsh-live-compact-pro";
 export const inject = ["tools", "commands", "tokenMeter"];
@@ -89,7 +89,8 @@ export function apply(ctx, config) {
           if (busy.has(session)) break;
         }
         const id = randomUUID();
-        const cut = compact.prepare(session.id, modelSelection, session.deriveMessages(), nodes,
+        const messages = alignDshMessages(session.deriveMessages(), nodes, session.surface);
+        const cut = compact.prepare(session.id, modelSelection, messages, nodes,
           totalTokens, text => ctx.tokenMeter.estimateMessage(checkpoint(id, text)), newCuts > 0);
         if (!cut || signal.aborted || session.seq !== logRevision) break;
         commit(session, turn, cut, id);
