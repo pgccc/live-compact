@@ -2,8 +2,8 @@
 # Install the local build after Desktop exits. Do not restart it or touch its sessions.
 set -eu
 umask 077
-version=0.2.2
 package=dsh-live-compact-pro
+version=$(/usr/bin/plutil -extract version raw -o - "${0:A:h:h}/packages/$package/package.json")
 cli="/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"
 root=${DSH_HOME:-$HOME/.dsh}
 profile="$root/profiles/desktop"

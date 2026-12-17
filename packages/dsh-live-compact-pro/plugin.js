@@ -167,10 +167,14 @@ export function apply(ctx, config) {
       const s = compact.store.readStats();
       const hit = s.totalInputTokens ? (100 * s.totalCacheReadTokens / s.totalInputTokens).toFixed(1) + "%" : "暂无数据";
       const frequency = s.totalRequests ? (100 * s.modifiedRequests / s.totalRequests).toFixed(1) + "%" : "暂无数据";
-      return { kind: "success", text: "Live Compact · " + local + "本机累计 " + s.modifiedRequests + " 批，" + s.totalNewCuts +
-        " 张卡，累计触发率 " + frequency + "，估算减少 " +
-        s.totalSavedTokens + " tokens，缓存读取占比 " + hit + "。最低门槛 " +
-        compact.config.minTokens + " tokens，按窗口压力保护最近至少 " + Math.max(5, compact.config.keepRounds) + " 轮，常规冷却 " + compact.config.cooldownSteps + " 步。" };
+      // DSH only offers an expandable command body for multiline results.
+      const text = [
+        `本机累计估算减少 ${s.totalSavedTokens} tokens，${s.modifiedRequests} 批，${s.totalNewCuts} 张卡。`,
+        `累计触发率 ${frequency}，缓存读取占比 ${hit}。`,
+        local,
+        `最低门槛 ${compact.config.minTokens} tokens，按窗口压力保护最近至少 ${Math.max(5, compact.config.keepRounds)} 轮，常规冷却 ${compact.config.cooldownSteps} 步。`,
+      ].join("\n");
+      return { kind: "success", text };
     },
   });
 }

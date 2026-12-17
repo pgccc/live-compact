@@ -175,9 +175,11 @@ try {
         if (checked) return next();
         checked = true;
         if (!agent.session.surface.systemNodes.some(n => n.isEmpty)) throw new Error("Missing empty system node");
-        const command = ctx.commands.find(agent, "live-compact");
-        const stats = await command.handler({ agent });
-        if (!stats.text.includes("${stats.totalSavedTokens}") || !stats.text.includes("本机累计") || !ctx.commands.find(agent, "compact")) {
+        const execution = await ctx.commands.execute(agent, "/live-compact", [], new AbortController().signal);
+        const result = execution?.result;
+        const [summary, ...details] = (result?.text ?? "").split("\\n");
+        if (result?.kind !== "success" || !summary.includes("本机累计") || !summary.includes("${stats.totalSavedTokens} tokens")
+          || !details.some(line => line.includes("缓存读取占比")) || !ctx.commands.find(agent, "compact")) {
           throw new Error("Missing statistics or native compact command");
         }
         return next();

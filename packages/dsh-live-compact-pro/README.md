@@ -2,7 +2,7 @@
 
 把较早的工具调用和输出压缩为摘录卡，按需回查原文。复用 [live-compact](https://github.com/pgccc/live-compact) 的选段、摘录、成本判断和备份逻辑。插件直接写入 DSH 的会话历史，无需代理、额外密钥或摘要模型。
 
-插件 0.2.3 将 DSH 版本范围放宽至 `>=0.3.0-rc.1`，包含 0.3.0 的各个 RC、正式版及后续版本，不设上限。已在 DSH 0.3.0 的 rc.1、rc.2 和 rc.3 上通过集成测试。
+插件 0.2.4 修复了桌面版 `/live-compact` 统计被截断后无法展开的问题。DSH 版本要求为 `>=0.3.0-rc.1`，包含 0.3.0 的各个 RC、正式版及后续版本，不设上限。
 
 ## 默认优先保留近期工作
 
@@ -26,13 +26,13 @@ DSH 使用当前模型的 `request/context` 窗口。切换模型或窗口未知
 
 ## 从 npm 安装
 
-桌面版打开「插件 → 添加插件」，输入 `dsh-live-compact-pro@0.2.3`，确认安装并启用。按提示重启后，在会话里输入 `/live-compact` 查看统计。
+桌面版打开「插件 → 添加插件」，输入 `dsh-live-compact-pro@0.2.4`，确认安装并启用。按提示重启后，在会话里输入 `/live-compact` 查看统计。
 
 网页版和无界面模式分别使用以下命令，选择正在使用的 profile 即可。
 
 ```sh
-dsh plugin --profile web add dsh-live-compact-pro@0.2.3
-dsh plugin --profile headless add dsh-live-compact-pro@0.2.3
+dsh plugin --profile web add dsh-live-compact-pro@0.2.4
+dsh plugin --profile headless add dsh-live-compact-pro@0.2.4
 ```
 
 ## 从源码构建和本机安装
@@ -46,13 +46,13 @@ npm run pack:dsh
 
 - **桌面版**　在「插件 → 添加插件」粘贴 `packages/dsh-live-compact-pro` 的绝对目录，确认安装并启用。请保留该目录和编译产物。桌面版通过应用管理自己的 profile。
 - **本机商店**　在仓库根目录运行 `npm run market:dsh`。在「插件 → 实验性插件」开启自定义插件市场，然后在「发现 → 添加索引源」粘贴 `http://127.0.0.1:3437/index.json`，搜索 Live Compact Pro，点击安装并确认。端口被占用时用 `PORT=3438 npm run market:dsh`。安装后可移除本地索引并按 Ctrl+C 关闭服务。重新从本地索引下载安装需重新启动服务。
-- **命令行**　在仓库根目录执行 `dsh plugin --profile headless add "$PWD/.build/dsh/dsh-live-compact-pro-0.2.3.tgz"`。网页版把 headless 换成 web。
+- **命令行**　在仓库根目录执行 `dsh plugin --profile headless add "$PWD/.build/dsh/dsh-live-compact-pro-0.2.4.tgz"`。网页版把 headless 换成 web。
 
 三种方式任选一种。按 DSH 提示重启或重新加载。建议先开新会话试用，避免与其他自动压缩插件同时使用。插件保留 DSH 自带的压力保护和 `/compact`。
 
 ## 使用与数据
 
-- 在支持斜杠命令的界面输入 `/live-compact` 查看本次加载后当前会话最近至多 100 个步骤的触发率，以及本机累计批次、卡片数、触发率、估算减少的上下文 token 和缓存读取占比。估算减少量只计每次新替换的差值，实际计费以供应商为准。统计文件为 `$DSH_HOME/dsh-live-compact-pro/stats.json`。
+- 输入 `/live-compact`，首行显示本机累计估算减少的 token、批次和卡片数。桌面版点击命令行可展开详情，查看本次加载后当前会话最近至多 100 个步骤的触发率，以及本机累计触发率和缓存读取占比。估算减少量只计每次新替换的差值，实际计费以供应商为准。统计文件为 `$DSH_HOME/dsh-live-compact-pro/stats.json`。
 - 每次模型步骤前检查当前会话，按上表选择可压缩范围。不会跨越已有检查点，也会跳过用户输入、系统指令、附件和未配对的工具调用。备份写入及 SHA-256 回读校验成功才提交。压缩会丢失部分细节。
 - 模型可调用 `live_compact_recall(ref_id, pattern?, start_line?, limit?)` 读取同一会话的备份。pattern 为忽略大小写的字面子串，最多 256 字符。省略 pattern 时从 start_line 指定的行开始。默认返回 120 行，最多 400 行、24,000 字符。
 - 备份保存在 `$DSH_HOME/dsh-live-compact-pro/shadow`。备份含可见历史文本、命令和工具输出，可能含敏感信息。插件不保存推理块，不主动发起网络请求。DSH 会把卡片与召回结果发给当前模型。备份满额后优先轮转旧文件，当前会话可见的卡片在该次写入时受保护，其他会话的旧引用可能过期。
@@ -86,8 +86,8 @@ npm run pack:dsh
 
 ## English quick start
 
-Plugin 0.2.3 declares DSH `>=0.3.0-rc.1` with no upper bound. Integration tests passed on DSH 0.3.0-rc.1, 0.3.0-rc.2 and 0.3.0-rc.3.
+Plugin 0.2.4 requires DSH `>=0.3.0-rc.1`. The first line of `/live-compact` shows estimated token savings, batches and cards. Click the command row in Desktop to expand the full statistics.
 
-Ordinary pruning starts at 60% of the smaller of 160,000 tokens and the actual window. Keep ten recent rounds and wait ten replies between ordinary batches. High and emergency pressure use 75% and 85% of actual capacity. In Desktop, open **Plugins → Add plugin**, enter `dsh-live-compact-pro@0.2.3` and enable it. For the web profile, run `dsh plugin --profile web add dsh-live-compact-pro@0.2.3`. The following steps are only needed for a local build.
+Ordinary pruning starts at 60% of the smaller of 160,000 tokens and the actual window. Keep ten recent rounds and wait ten replies between ordinary batches. High and emergency pressure use 75% and 85% of actual capacity. In Desktop, open **Plugins → Add plugin**, enter `dsh-live-compact-pro@0.2.4` and enable it. For the web profile, run `dsh plugin --profile web add dsh-live-compact-pro@0.2.4`. The following steps are only needed for a local build.
 
 Run `npm ci` and `npm run pack:dsh` at the repository root. In Desktop, use **Plugins → Add plugin** with the absolute path to `packages/dsh-live-compact-pro`. For local Discover, run `npm run market:dsh` and add the printed index URL. Use `/live-compact` for statistics. Older tool results are replaced by persistent excerpts. Text backups under `$DSH_HOME/dsh-live-compact-pro` may contain sensitive logs. Uninstalling stops new replacements and removes the recall tool. Existing cards and backups remain.
