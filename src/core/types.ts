@@ -118,6 +118,7 @@ export interface SessionLedger {
 
 export interface LiveCompactConfig {
   continuity: boolean;
+  predictive: boolean;
   contextWindow?: number;
   cooldownSteps: number;
   batchMinSavings: number;
@@ -146,7 +147,7 @@ export interface LiveCompactConfig {
   cacheReadRatio?: number;
   /** Requests including this one over which a new cloud cut should pay back. */
   cachePaybackRequests: number;
-  /** Locally retrieve previously omitted evidence on later Responses turns. */
+  /** Retrieve omitted evidence on later Responses or DSH turns. */
   autoRecall: boolean;
   /** Output (including reasoning) price relative to ordinary input. */
   outputPriceRatio: number;
@@ -181,7 +182,19 @@ export interface RequestMeta {
   cwd?: string;
 }
 
+/** Only numeric scheduling signals and stable reason codes, never session or prompt text. */
+export type DecisionDiagnostics = Partial<import("./continuity.js").ScheduleDiagnostics> & {
+  pendingTokens?: number;
+  inputMargin?: number;
+  warmTokens?: number;
+  cacheRatio?: number;
+  recallTokens?: number;
+  after?: number;
+  cleanupPending?: boolean;
+};
+
 export interface CompactOutcome {
+  decision?: DecisionDiagnostics;
   modified: boolean;
   body: Record<string, unknown>;
   sessionKey: string;
@@ -223,6 +236,17 @@ export interface UsageObservation {
 }
 
 export interface GlobalStats {
+  lastDecision?: DecisionDiagnostics;
+  /** Only requests recorded since these counters became available. Rates are fractions. */
+  activity: {
+    requests: number;
+    compactedRequests: number;
+    /** Automatic evidence added to the context, independent of whether the model used it. */
+    recallRequests: number;
+    recallTokens: number;
+    triggerRate: number | null;
+    recallRate: number | null;
+  };
   totalRequests: number;
   modifiedRequests: number;
   totalNewCuts: number;

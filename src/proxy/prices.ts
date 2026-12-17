@@ -49,7 +49,17 @@ export class GatewayPrices {
     const url = new URL(target);
     const path = url.pathname.replace(/(?:\/backend-api\/codex|\/v1)?\/responses\/?$/, "/v1/models");
     if (path === url.pathname) return null;
-    const key = url.origin + path;
+    return this.fromCatalog(url.origin + path, model);
+  }
+
+  // DSH exposes a provider name, not the original HTTP request. Only use the
+  // local Magpie catalog. A model identifier is a map key, never a URL.
+  async magpie(route: { provider: string; model: string }): Promise<ModelPrices | null> {
+    if (route.provider !== "magpie" || !route.model) return null;
+    return this.fromCatalog("http://127.0.0.1:3425/v1/models", route.model);
+  }
+
+  private async fromCatalog(key: string, model: string): Promise<ModelPrices | null> {
     let entry = this.entries.get(key);
     if (!entry || entry.expires <= Date.now()) {
       const next = { expires:Date.now()+900_000, data:loadCatalog(key).catch(() => new Map<string,ModelPrices>()) };

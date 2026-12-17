@@ -9,6 +9,14 @@ await build({
   bundle: true, platform: "node", format: "esm", target: "node22",
   external: Object.keys(pkg.peerDependencies),
 });
+// DSH resolves these imports from the running client, including its React instance.
+await build({
+  entryPoints: [dir + "client.jsx"], outfile: dir + pkg.exports["./client"],
+  bundle: true, platform: "browser", format: "cjs", target: "es2022",
+  external: pkg.dsh.client.external,
+  banner: { js: `window.__ModuleLoader__.load({ id: ${JSON.stringify(pkg.name)}, factory(require) { const module = { exports: {} };` },
+  footer: { js: "return module.exports; } });" },
+});
 await copyFile(new URL("../LICENSE", import.meta.url), dir + "dist/LICENSE");
 const out = fileURLToPath(new URL("../.build/dsh/", import.meta.url));
 await mkdir(out, { recursive: true });

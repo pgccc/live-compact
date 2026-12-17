@@ -16,6 +16,7 @@ const home = await mkdtemp(join(tmpdir(), "live-compact-dsh-"));
 const dshHome = join(home, ".dsh");
 const requests = [];
 let readLimit = 7;
+let textReply = "TEST_OK";
 let ref, recalled = false, resumed = false, readAfterResume = false;
 
 function reply(res, tool, input) {
@@ -23,7 +24,7 @@ function reply(res, tool, input) {
     { type: "message_start", message: { usage: { input_tokens: 22000, cache_read_input_tokens: 5000 } } },
     { type: "content_block_start", index: 0, content_block: tool
       ? { type: "tool_use", id: "call_" + requests.length, name: tool, input: {} }
-      : { type: "text", text: "TEST_OK" } },
+      : { type: "text", text: textReply } },
     ...(tool ? [{ type: "content_block_delta", index: 0,
       delta: { type: "input_json_delta", partial_json: JSON.stringify(input) } }] : []),
     { type: "content_block_stop", index: 0 },
@@ -78,7 +79,8 @@ async function cli(...args) {
 try {
   for (let i = 0; i < 12; i++) {
     await writeFile(join(home, "sample" + i + ".txt"), Array.from({length: 800}, (_, j) =>
-      j === 400 ? "HIDDEN_VALUE_" + i : "file " + i + " line " + j + " abcdefghijklmnopqrstuvwxyz").join("\n"));
+      j === 400 ? "HIDDEN_VALUE_" + i : i === 0 && j === 399 ? "worker=RefreshTimeout trace_id=CHECK_EVIDENCE_47" :
+        "file " + i + " line " + j + " abcdefghijklmnopqrstuvwxyz").join("\n"));
   }
   const probe = join(home, "discover.mjs");
   await writeFile(probe, `
@@ -128,13 +130,22 @@ try {
   assert.equal(requests.length,8);
   assert.ok(!ref, "default route compacted at low pressure");
   requests.length = 0;
-  // At ~110k tokens in a million-token window, a 9k old result qualifies while
-  // ten recent results must still be available verbatim. Exercise the actual pre-step gate.
+  // The same ~110k tool history should fit comfortably in a million-token
+  // route, but qualify for routine compaction on a smaller model.
   readLimit = 12;
   const normal = JSON.parse(await readFile(patch, "utf8"));
   const largeWindow = join(home, "large-window.json");
   await writeFile(largeWindow, JSON.stringify([...normal, {id: pkg.name, config: {contextWindow: 1000000}}]));
-  await cli("headless", "--patch", largeWindow, "Check ordinary compaction.");
+  await cli("headless", "--patch", largeWindow, "Read local files with the large window.");
+  assert.equal(requests.length, 13);
+  assert.ok(!ref, "large window compacted at low pressure");
+  for (let i = 0; i < 12; i++) assert.ok(JSON.stringify(requests.at(-1).messages).includes("HIDDEN_VALUE_" + i));
+  requests.length = 0;
+  const ordinaryWindow = join(home, "ordinary-window.json");
+  await writeFile(ordinaryWindow, JSON.stringify([...normal, {id: pkg.name, config: {contextWindow: 160000}}]));
+  const ordinaryAnswer = await cli("headless", "--patch", ordinaryWindow, "--json", "Check ordinary compaction.");
+  const ordinaryId = ordinaryAnswer.match(/session-[a-f0-9-]+/)?.[0];
+  assert.ok(ordinaryId);
   assert.ok(ref && recalled);
   const ordinary = requests.findIndex(req => JSON.stringify(req.messages).includes(ref));
   assert.equal(ordinary, 11);
@@ -145,9 +156,10 @@ try {
   ref = undefined;
   recalled = false;
   readLimit = 7;
-  // Force emergency pressure with the loopback fixture, independent of provider defaults.
+  // Six reads reach ~64k, a cut leaves ~55k. In a 62k window that is
+  // sustained emergency pressure, with no hard overflow on the next step.
   const testPatch = JSON.parse(await readFile(patch, "utf8"));
-  testPatch.push({ id: pkg.name, config: { contextWindow: 32000, cooldownSteps: 3 } });
+  testPatch.push({ id: pkg.name, config: { contextWindow: 62000, cooldownSteps: 3 } });
   await writeFile(patch, JSON.stringify(testPatch));
   const answer = await cli("headless", "--patch", patch, "--json", "Use the provided local sample files.");
   assert.ok(answer.includes("TEST_OK"), answer.slice(-600));
@@ -163,6 +175,8 @@ try {
   const refs = currentRefs();
   assert.equal(refs.size, 1, "sustained emergency pressure bypassed cooldown");
   assert.ok(stats.totalNewCuts === priorCuts + refs.size && stats.totalSavedTokens > 0 && stats.totalCacheReadTokens > 0);
+  assert.equal(stats.lastDecision.reason, "cooldown");
+  assert.ok(stats.lastDecision.total >= .85 * 62000 && stats.lastDecision.total < 62000);
   console.log("cuts", stats.totalNewCuts, "saved", stats.totalSavedTokens, "recall OK");
   const sessionId = answer.match(/session-[a-f0-9-]+/)?.[0];
   assert.ok(sessionId, answer.slice(0, 300));
@@ -194,6 +208,179 @@ try {
   for (const id of refs) assert.ok(resumedRefs.has(id));
   assert.ok(resumedRefs.size > refs.size, "no new checkpoint after resume");
   console.log("cuts after resume", resumedRefs.size);
+
+  // The identical workload on a 32k route is still overflowing after the
+  // first cut. Protect that route even before the cooldown expires.
+  const overflow = join(home, "overflow.json");
+  await writeFile(overflow, JSON.stringify([...normal, { id: pkg.name, config: { contextWindow: 32000, cooldownSteps: 3 } }]));
+  await writeFile(probe, "export function apply() {}");
+  requests.length = 0;
+  ref = undefined;
+  resumed = recalled = false;
+  await cli("headless", "--patch", overflow, "Read the same files under hard overflow.");
+  assert.equal(currentRefs().size, 2);
+  const overflowStats = JSON.parse(await readFile(join(dshHome, pkg.name, "stats.json")));
+  assert.ok(overflowStats.lastDecision.total >= 32000);
+  assert.equal(overflowStats.lastDecision.reason, "compacted");
+
+  // Build ten rounds before enabling pressure. Two protected diagnostics
+  // split the first five into three non-contiguous, one-round excerpts.
+  for (const n of [1, 3]) {
+    await writeFile(join(home, "sample" + n + ".txt"), "Test failed: KEEP_DIAGNOSTIC_" + n);
+  }
+  const trace = join(home, "batch.jsonl");
+  await writeFile(probe, `
+    import { appendFileSync } from "node:fs";
+    export function apply(ctx) {
+      ctx.on("session/event", (_, event) => {
+        if (event.type.startsWith("compaction/") || event.data?.source?.kind === "compact-checkpoint") {
+          appendFileSync(${JSON.stringify(trace)}, JSON.stringify(event) + "\\n");
+        }
+      });
+    }
+  `);
+  requests.length = 0;
+  ref = undefined;
+  recalled = resumed = false;
+  readLimit = 10;
+  const deferred = join(home, "deferred.json");
+  await writeFile(deferred, JSON.stringify([...normal, { id: pkg.name, config: { minTokens: 1000000 } }]));
+  const backlog = await cli("headless", "--patch", deferred, "--json", "Read ten files.");
+  const backlogId = backlog.match(/session-[a-f0-9-]+/)?.[0];
+  assert.ok(backlogId && !ref && requests.length === 11);
+  // ~84k before the three-card batch, ~55k afterwards. Leave enough
+  // headroom to test ordinary cooldown on the tool continuation and resume.
+  await writeFile(patch, JSON.stringify([...normal, { id: pkg.name, config: { contextWindow: 70000 } }]));
+  const before = JSON.parse(await readFile(join(dshHome, pkg.name, "stats.json")));
+  await cli("headless", "--patch", patch, "--session-id", backlogId, "Continue with the backlog.");
+  const batchRefs = currentRefs();
+  assert.equal(batchRefs.size, 3);
+  assert.ok(recalled);
+  const input = JSON.stringify(requests.at(-2).messages);
+  for (const n of [1, 3]) assert.ok(input.includes("KEEP_DIAGNOSTIC_" + n));
+  for (const n of [0, 2, 4]) assert.ok(!input.includes("HIDDEN_VALUE_" + n));
+  const after = JSON.parse(await readFile(join(dshHome, pkg.name, "stats.json")));
+  assert.equal(after.modifiedRequests - before.modifiedRequests, 1);
+  assert.equal(after.totalNewCuts - before.totalNewCuts, 3);
+  const events = (await readFile(trace, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+  assert.deepEqual(events.map(e => e.type), ["compaction/start",
+    "compaction/prune", "user/message", "compaction/prune", "user/message", "compaction/summary", "user/message", "compaction/end"]);
+  const summary = events.at(-3).data;
+  assert.ok(summary.compactionId);
+  assert.equal(events.at(-1).data.error, undefined);
+  const prices = events.filter(e => e.type === "compaction/prune" || e.type === "compaction/summary").map(e => e.data);
+  assert.equal(prices.length, 3);
+  const shadowed = prices.flatMap(p => p.shadowedSeqs);
+  assert.equal(shadowed.length, 6);
+  assert.equal(new Set(shadowed).size, 6);
+  const tokens = prices.reduce((sum, p) => sum + p.shadowedTokenCount, 0);
+  assert.ok(summary.summary[0].text.startsWith(`本批 3 张卡，共替换 6 条历史记录，原文约 ${tokens} tokens。`));
+  for (const id of batchRefs) assert.ok(summary.summary.some(block => block.text.includes(id)));
+  for (const [i, event] of events.entries()) {
+    if (event.type === "compaction/prune") continue;
+    if (event.type === "user/message") {
+      const meter = events[i - 1];
+      assert.equal(event.data.source.compactionId, summary.compactionId);
+      assert.equal(event.seq, meter.seq + 1);
+      assert.ok(event.sourceEventSeqs.includes(meter.seq));
+      assert.deepEqual(meter.data.shadowedRange, { start: event.surfaceOp.startSeq, end: event.surfaceOp.endSeq });
+    } else assert.equal(event.data.compactionId, summary.compactionId);
+  }
+  resumed = readAfterResume = true;
+  await cli("headless", "--patch", patch, "--session-id", backlogId, "Continue after the batch.");
+  assert.deepEqual(currentRefs(), batchRefs, "batch cooldown and checkpoints must survive resume");
+  console.log("one summary, three separately metered cards and resume OK");
+
+  // A direct answer is checked only after successful settlement. Re-open the
+  // earlier 160k session with room for a notice and no additional compaction.
+  const evidenceStats = join(home, "evidence-stats.txt");
+  const exactTask = "此前日志 sample0.txt 中“RefreshTimeout”的追踪号是什么？只输出原始追踪号，无法核实写 UNKNOWN。";
+  await writeFile(probe, `
+    import { writeFileSync } from "node:fs";
+    export const inject = ["commands"];
+    export function apply(ctx) {
+      let owner, recordedArgs = false;
+      ctx.on("agent/pre-step", async ({agent}, next) => { owner = agent; return next(); });
+      ctx.on("session/event", (session, event) => {
+        if (event.type === "command/run" && event.data.name === "live-compact-answer" && "args" in event.data) recordedArgs = true;
+        if (event.type !== "turn/end" || owner?.session !== session) return;
+        queueMicrotask(async () => {
+          const execute = async line => (await ctx.commands.execute(owner, line, [], new AbortController().signal)).result;
+          const before = JSON.stringify(session.deriveMessages());
+          const latest = await execute("/live-compact-answer");
+          const direct = await execute(${JSON.stringify("/live-compact-answer " + exactTask)});
+          const missing = await execute(${JSON.stringify("/live-compact-answer " + exactTask.replace("RefreshTimeout", "MissingJob"))});
+          const manual = await execute("/live-compact-check");
+          const evidenceText = (await execute("/live-compact")).text;
+          const unchanged = before === JSON.stringify(session.deriveMessages());
+          writeFileSync(${JSON.stringify(evidenceStats)}, JSON.stringify({
+            latest, direct, missing, manual, evidenceText, recordedArgs, unchanged,
+          }));
+        });
+      });
+    }
+  `);
+  // The backup is already available, but there is no prior precise question.
+  // No command may add a model request or expose the result on the model surface.
+  const explicitOnly = join(home, "explicit-only.json");
+  await writeFile(explicitOnly, JSON.stringify([...normal, { id: pkg.name, config: {
+    contextWindow: 1000000, autoRecall: false,
+  } }]));
+  requests.length = 0;
+  await cli("headless", "--patch", explicitOnly, "--session-id", ordinaryId, "Continue reviewing.");
+  assert.equal(requests.length, 1);
+  const directRun = JSON.parse(await readFile(evidenceStats, "utf8"));
+  assert.equal(directRun.latest.kind, "error");
+  assert.equal(directRun.direct.kind, "success");
+  assert.match(directRun.direct.text, /sample0\.txt 第 400 行.*RefreshTimeout\nCHECK_EVIDENCE_47$/);
+  assert.equal(directRun.missing.kind, "error");
+  assert.equal(directRun.recordedArgs, false);
+  assert.equal(directRun.unchanged, true);
+  assert.doesNotMatch(directRun.evidenceText, /CHECK_EVIDENCE_47|RefreshTimeout|sample0/);
+  for (const [answer, counts] of [
+    ["UNKNOWN", "一致 0 次，误拒答 1 次，不符 0 次"],
+    ["WRONG_TRACE", "一致 0 次，误拒答 0 次，不符 1 次"],
+    ["CHECK_EVIDENCE_47", "一致 1 次，误拒答 0 次，不符 0 次"],
+  ]) {
+    requests.length = 0;
+    textReply = answer;
+    await rm(evidenceStats, { force: true });
+    const checked = await cli("headless", "--patch", largeWindow, "--session-id", ordinaryId, exactTask);
+    assert.ok(checked.includes(answer), "the plugin must preserve a settled answer");
+    assert.equal(requests.length, 1, "checking an answer must not trigger another paid request");
+    const submitted = JSON.stringify(requests[0].messages.at(-1));
+    assert.ok(submitted.includes("CHECK_EVIDENCE_47") && submitted.includes("verified"), "missing verified notice");
+    const { latest, direct, missing, evidenceText, manual, recordedArgs, unchanged } = JSON.parse(await readFile(evidenceStats, "utf8"));
+    assert.equal(recordedArgs, false);
+    assert.equal(unchanged, true);
+    assert.deepEqual(latest, directRun.direct);
+    assert.deepEqual(direct, directRun.direct);
+    assert.equal(missing.kind, "error");
+    assert.doesNotMatch(missing.text, /CHECK_EVIDENCE_47/);
+    assert.ok(evidenceText.includes(counts), evidenceText);
+    assert.doesNotMatch(evidenceText, /CHECK_EVIDENCE_47|WRONG_TRACE|RefreshTimeout|sample0/);
+    assert.equal(manual.kind, "success");
+    if (answer === "CHECK_EVIDENCE_47") {
+      assert.doesNotMatch(evidenceText, /live_compact_recall/);
+      assert.doesNotMatch(manual.text, /CHECK_EVIDENCE_47/);
+    } else {
+      assert.match(evidenceText, /live_compact_recall 回查卡 dsh_\w+，核对工具 #\d+ 输出第 \d+ 行/);
+      assert.match(manual.text, /sample0\.txt 第 400 行.*\nCHECK_EVIDENCE_47$/);
+    }
+  }
+  // A newer exact question with no supporting record must not fall back to
+  // the earlier successful question, including after reloading the plugin.
+  await rm(evidenceStats, { force: true });
+  requests.length = 0;
+  await cli("headless", "--patch", explicitOnly, "--session-id", ordinaryId, exactTask.replace("RefreshTimeout", "MissingJob"));
+  const expired = JSON.parse(await readFile(evidenceStats, "utf8"));
+  assert.equal(requests.length, 1);
+  assert.equal(expired.latest.kind, "error");
+  assert.doesNotMatch(expired.latest.text, /CHECK_EVIDENCE_47/);
+  assert.deepEqual(expired.direct, directRun.direct);
+  textReply = "TEST_OK";
+  console.log("verified recall, post-answer check and redacted recovery hint OK");
+
   await cli("plugin", "--profile", "headless", "remove", pkg.name);
   assert.ok(!(await cli("headless", "--dump-config")).includes("name: " + pkg.name));
   await cli("headless", "--session-id", sessionId, "Continue without the plugin.");

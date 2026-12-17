@@ -1,0 +1,206 @@
+{
+  "gin": {
+    "version": "1.10.0",
+    "url": "https://proxy.golang.org/github.com/gin-gonic/gin/@v/v1.10.0.zip",
+    "sha256": "c983efe780ee7c250a287eb26f228e0f7b77667c5ff9f4448cd54f05d28f5e70",
+    "symbols": [
+      {
+        "path": "gin.go",
+        "key": "regRemoveRepeatedChar",
+        "line": 45,
+        "expected": "var regRemoveRepeatedChar = regexp.MustCompile(\"/{2,}\")"
+      },
+      {
+        "path": "context.go",
+        "key": "abortIndex",
+        "line": 51,
+        "expected": "const abortIndex int8 = math.MaxInt8 >> 1"
+      },
+      {
+        "path": "gin.go",
+        "key": "defaultMultipartMemory",
+        "line": 24,
+        "expected": "const defaultMultipartMemory = 32 << 20 // 32 MB"
+      }
+    ],
+    "fn": "parseAccept",
+    "fpath": "utils.go",
+    "declaration": "func parseAccept(acceptHeader string) []string {",
+    "reads": [
+      { "cmd": "sed -n '1,732p' gin.go", "sha": "b396db448f7ac685ae9384a0a6bc9712d1dc7b269928cef0ccec91c8c9e879cb" },
+      { "cmd": "sed -n '1,829p' context.go", "sha": "35e642d80689afed186da60f6c500a58a1e5e431cda80e8240d62d9be07af7b2" },
+      { "cmd": "sed -n '830,1267p' context.go", "sha": "6ede2b92d41bd71f0a861d18146ae912ccad60f6ddfe65ad5326b5d507abf8e4" },
+      { "cmd": "sed -n '1,164p' utils.go", "sha": "df600499180c8aee71aae5f5334adbda55262143821317d50750728f0773cc93" },
+      { "cmd": "sed -n '1,895p' tree.go", "sha": "14ee92d539020ff68007419e96b0bb0466f1fb8dd30b7655a86d2971d87b5641" },
+      { "cmd": "cat auth.go binding/binding.go binding/binding_nomsgpack.go binding/default_validator.go binding/form.go binding/form_mapping.go binding/header.go binding/json.go binding/msgpack.go", "sha": "b635fc4dc62f30f2106ceda8a8fe388f41ebf3e6da45bf637b021ceeb07c1d2f" },
+      { "cmd": "cat binding/multipart_form_mapping.go binding/protobuf.go binding/query.go binding/toml.go binding/uri.go binding/xml.go binding/yaml.go context_appengine.go debug.go deprecated.go doc.go errors.go fs.go ginS/gins.go internal/bytesconv/bytesconv_1.19.go internal/bytesconv/bytesconv_1.20.go internal/json/go_json.go internal/json/json.go internal/json/jsoniter.go internal/json/sonic.go", "sha": "1baad10c7a35f32d78223b4a8b314364ba3c4f69279b65534fffb895d7081331" },
+      { "cmd": "cat logger.go mode.go path.go recovery.go render/data.go render/html.go render/json.go render/msgpack.go render/protobuf.go render/reader.go", "sha": "85580ec704e81fca327bedf636c7b1eaf2255b3a17b968418f4eb2c2407e11f9" },
+      { "cmd": "cat render/redirect.go render/render.go render/text.go render/toml.go render/xml.go render/yaml.go response_writer.go routergroup.go version.go auth_test.go benchmarks_test.go binding/binding_msgpack_test.go", "sha": "fd5b568c4bf6acc50f0be7db5380ceb534c9af3c7dfe2befc70e973680284090" },
+      { "cmd": "sed -n '1,989p' binding/binding_test.go", "sha": "c8ad24342f8deca8a7b9841e3071fe91136f4f205b50e62725a1d4592255474e" },
+      { "cmd": "sed -n '990,1373p' binding/binding_test.go", "sha": "c4fd0ea17abe2a5eaa75227e4a459f5e5516e60ca6025d7c47816422b8bd7181" },
+      { "cmd": "cat binding/default_validator_benchmark_test.go binding/default_validator_test.go binding/form_mapping_benchmark_test.go binding/form_mapping_test.go binding/json_test.go binding/msgpack_test.go binding/multipart_form_mapping_test.go binding/toml_test.go binding/validate_test.go binding/xml_test.go binding/yaml_test.go", "sha": "cf413e0b5601380d02ba95b527ca19d0e0772d5cc3e95d8c16e8df9808da8ec7" },
+      { "cmd": "cat context_1.18_test.go context_1.19_test.go", "sha": "e4a77713c6bba5191700ddf07dd16b1f8a0770ad454c563dad2b87b2774ceae8" },
+      { "cmd": "sed -n '1,835p' context_test.go", "sha": "832e10d63c11a897be43aa623632d9cb94b70fe0347b45a99a05efda634bb914" },
+      { "cmd": "sed -n '836,1617p' context_test.go", "sha": "644f3e1f4b0701b0492b915221d13ddded1b8fb2db366ec494467900fdd52b82" },
+      { "cmd": "sed -n '1618,2569p' context_test.go", "sha": "863db93be525885cfb1b6f863f3ee8fc77d3148ec7f89a69242372b31e7f1d51" },
+      { "cmd": "sed -n '2570,2713p' context_test.go", "sha": "b0e202d089481e3f7fed2807e81669643dd5a4178787a1031b8b5b99ab8658a0" },
+      { "cmd": "cat debug_test.go deprecated_test.go errors_test.go", "sha": "f95de6ca5042a146cd02398a4b262b794eadedb25f36810e6691ae9b6f284675" },
+      { "cmd": "sed -n '1,563p' gin_integration_test.go", "sha": "6066fc50fc549d3491765046b32027eb99daaaade5db77994ffd7b56917e3969" },
+      { "cmd": "sed -n '1,756p' gin_test.go", "sha": "b6b49bafc1058c363e6a13e63bc9243fa41c26b75d83b8d830f0013910a7308c" },
+      { "cmd": "cat githubapi_test.go internal/bytesconv/bytesconv_test.go", "sha": "289e39382b1fc3925593d45187b6c13575fa8c994e1ddd51d0d4a84baa3c3055" }
+    ]
+  },
+  "click": {
+    "version": "8.1.8",
+    "url": "https://files.pythonhosted.org/packages/b9/2e/0090cbf739cee7d23781ad4b89a9894a41538e4fcf4c31dcdd705b78eb8b/click-8.1.8.tar.gz",
+    "sha256": "ed53c9d8990d83c2a27deae68e4ee337473f6330c040a31d4225c9574d16096a",
+    "symbols": [
+      {
+        "path": "src/click/_compat.py",
+        "key": "_ansi_re",
+        "line": 12,
+        "expected": "_ansi_re = re.compile(r\"\\033\\[[;?0-9]*[a-zA-Z]\")"
+      },
+      {
+        "path": "src/click/parser.py",
+        "key": "_flag_needs_value",
+        "line": 48,
+        "expected": "_flag_needs_value = object()"
+      },
+      {
+        "path": "src/click/termui.py",
+        "key": "_ansi_reset_all",
+        "line": 47,
+        "expected": "_ansi_reset_all = \"\\033[0m\""
+      }
+    ],
+    "fn": "split_opt",
+    "fpath": "src/click/parser.py",
+    "declaration": "def split_opt(opt: str) -> t.Tuple[str, str]:",
+    "reads": [
+      { "cmd": "sed -n '1,623p' src/click/_compat.py", "sha": "2062a1fc9e5075f2842e2b6745f4c61e779e8d6c680b0fcd5fdb5f31b75c837c" },
+      { "cmd": "sed -n '1,531p' src/click/parser.py", "sha": "878b2775ca45e4e1eb65037cbc3f0859be4e072bd6ec005b8514e8c68beba92f" },
+      { "cmd": "sed -n '1,712p' src/click/termui.py", "sha": "ee4a9e95b3d99f062d9e11c6d8758b2ee91dbd7285eb1350befea84a3c5d1436" },
+      { "cmd": "sed -n '713,784p' src/click/termui.py", "sha": "d3ca8d726f76f49d2fa62a090ac8bd20955e48df9b31fff154d52ad177d2e72d" },
+      { "cmd": "sed -n '1,624p' src/click/utils.py", "sha": "71ef88acef6294823be8b1a4537e78a4e7476dea4cf147ed7cd1fb49f314ff6f" },
+      { "cmd": "cat docs/conf.py src/click/__init__.py", "sha": "c1e2774a57902d262c2d7e53c3a70cc9d36d911c2d60221a3e9c252b8e8d31e7" },
+      { "cmd": "sed -n '1,788p' src/click/_termui_impl.py", "sha": "6b9cfb23d80e15e326bbb19bebf44fc90f063ee54fd4479b962c5c5923d240f9" },
+      { "cmd": "cat src/click/_textwrap.py src/click/_winconsole.py", "sha": "6318e0b34b6f1cb608bbc2f22a7aca8fd498660e43a16b65dbb7528c4254c8aa" },
+      { "cmd": "sed -n '1,673p' src/click/core.py", "sha": "00dced05bf77ed36665eaf16ac24f738b21b2f7b92497f55cd427ea51e844933" },
+      { "cmd": "sed -n '674,1338p' src/click/core.py", "sha": "ddc1394c37eb54db35b274e10e902a54d093223d5e3700adda65822149f3f2d9" },
+      { "cmd": "sed -n '1339,2037p' src/click/core.py", "sha": "ca7669331c64e6cceadb2225d50433f8591a436ee215b2a7efd27cddc5c0f49a" },
+      { "cmd": "sed -n '2038,2734p' src/click/core.py", "sha": "a3ef52ac46ec978e244f4fbe5c51bc7c83b71e5bcb2a30361880294bb7948862" },
+      { "cmd": "sed -n '2735,3047p' src/click/core.py", "sha": "1256a5b4dfb887865db490abc20cb497337a23fa640096437201df262255042c" },
+      { "cmd": "sed -n '1,562p' src/click/decorators.py", "sha": "eede85f905a8c2d2e1e85ffa97ee18578638c8d4dca85404bbd8b7ef3233ebcb" },
+      { "cmd": "cat src/click/exceptions.py src/click/formatting.py src/click/globals.py", "sha": "b74936eab3015382f585b942fffc389a993002e01fbaa17980ed2ff17f959569" },
+      { "cmd": "sed -n '1,603p' src/click/shell_completion.py", "sha": "4d1d1d5c419cbd66fd128dda6901171a19ef352dc51781f841cb8b9ef02f628e" },
+      { "cmd": "sed -n '1,783p' src/click/types.py", "sha": "7947705b9d325c2a6f9c86f05b58e798a2756e17ac506ccf9da7ca55dfbeb4c6" },
+      { "cmd": "sed -n '784,1093p' src/click/types.py", "sha": "40911119291a87d0eedfa5d13b351833407898bda4c96a6fd174c49982486945" },
+      { "cmd": "cat src/click/testing.py tests/conftest.py tests/test_arguments.py", "sha": "44e18550728853e3db0f52e76018a881fab65f7ca41d547c656b2f15821f4b33" },
+      { "cmd": "cat tests/test_basic.py tests/test_chain.py tests/test_command_decorators.py", "sha": "9d97fb8ea2aaff93d34bec17f1bbfe5bde0efea1a64b29298d89b59e94ac4ced" },
+      { "cmd": "cat tests/test_commands.py tests/test_compat.py tests/test_context.py tests/test_custom_classes.py", "sha": "04e8368e32de588a8ecf0dfc9e2a829ef1260550a4100593d420c3c54e04ca2a" }
+    ]
+  },
+  "zod": {
+    "version": "3.25.76",
+    "url": "https://registry.npmjs.org/zod/-/zod-3.25.76.tgz",
+    "sha256": "9e1f1a05f0dd0c1dab64ee91ceb9bf55cd44d35368c70edda80a2fdc70a88377",
+    "symbols": [
+      {
+        "path": "src/v4/core/regexes.ts",
+        "key": "integer",
+        "line": 124,
+        "expected": "export const integer: RegExp = /^\\d+$/;"
+      },
+      {
+        "path": "src/v4/core/util.ts",
+        "key": "NUMBER_FORMAT_RANGES",
+        "line": 524,
+        "expected": "export const NUMBER_FORMAT_RANGES: Record<checks.$ZodNumberFormats, [number, number]> = {"
+      },
+      {
+        "path": "src/v4/core/regexes.ts",
+        "key": "uuid7",
+        "line": 31,
+        "expected": "export const uuid7: RegExp = /*@__PURE__*/ uuid(7);"
+      }
+    ],
+    "fn": "getEnumValues",
+    "fpath": "src/v4/core/util.ts",
+    "declaration": "export function getEnumValues(entries: EnumLike): EnumValue[] {",
+    "reads": [
+      { "cmd": "sed -n '1,135p' src/v4/core/regexes.ts", "sha": "3d98827a5f73f4d748163a04860668fa321ce5bdfa5b0616d621af994e98f3ed" },
+      { "cmd": "sed -n '1,775p' src/v4/core/util.ts", "sha": "37260075a60848e723198288f17462435ae1bf0268278f992de19ddab8538479" },
+      { "cmd": "sed -n '1,899p' src/v4/core/checks.ts", "sha": "e4ebac4ddbba72de3c0924da53c8e2643646b4dd08aead3673ca849d7f3385df" },
+      { "cmd": "sed -n '900,1283p' src/v4/core/checks.ts", "sha": "fff8ac835545ef29ea007d7ecb37f717ffd3364a0e0805e5e2c6a61a4cdfcce5" },
+      { "cmd": "cat src/v4/classic/checks.ts src/v4/classic/coerce.ts src/v4/classic/compat.ts src/v4/classic/errors.ts src/v4/classic/external.ts src/v4/classic/index.ts src/v4/classic/iso.ts src/v4/classic/parse.ts", "sha": "b7144346fa3939e397dc68a885719c378a1765ee6cb1dd5def48ed659fbb8a46" },
+      { "cmd": "sed -n '1,685p' src/v4/classic/schemas.ts", "sha": "7e4c31b171e303aaeb05f5ea0cf82294de878d801c9fefa11b560888f843acf3" },
+      { "cmd": "sed -n '686,1406p' src/v4/classic/schemas.ts", "sha": "e56bf4e44cda80f8e8ff1b2674cd71ae16f0f283e602f0e94315495681c5f99b" },
+      { "cmd": "sed -n '1407,2054p' src/v4/classic/schemas.ts", "sha": "d1a6b7e00cfe825ab79ca3081fa2eec952963ebd34d642bc86e343f466e41b1c" },
+      { "cmd": "sed -n '1,883p' src/v4/core/api.ts", "sha": "f8bc67ebe09b7aeddb32107928e7285e06bf0ad31275467c3e19b54caa86841a" },
+      { "cmd": "sed -n '884,1594p' src/v4/core/api.ts", "sha": "5c989d8665606b2bf02d5db5c8b193dd189529197e77f6397631eae5ba73d805" },
+      { "cmd": "cat src/v4/core/config.ts src/v4/core/core.ts src/v4/core/doc.ts src/v4/core/errors.ts src/v4/core/function.ts src/v4/core/index.ts", "sha": "ffd94e6bd8100ef415f6b82620f3aa70dd668bd76f8080642d3f270344440dae" },
+      { "cmd": "cat src/v4/core/json-schema.ts src/v4/core/parse.ts src/v4/core/registries.ts", "sha": "0fed617e0cf4354c28cf41f9cfe9b36b79c0aa95d051b503d39b508eedf0b9a8" },
+      { "cmd": "sed -n '1,873p' src/v4/core/schemas.ts", "sha": "0d02cd2cd07105abac3d1d6de2c1f01e6306d7d72c9cb7e36fb5482779095a8e" },
+      { "cmd": "sed -n '874,1762p' src/v4/core/schemas.ts", "sha": "39d111ef9797e0121a1a2cce383dd7fb8e69fffb7ec8b6f5e022bd56fe1d5118" },
+      { "cmd": "sed -n '1763,2566p' src/v4/core/schemas.ts", "sha": "ce55284cccb4d9094f433707251f2d0010b2846698b6ff74ecf20221c1ea4645" },
+      { "cmd": "sed -n '2567,3385p' src/v4/core/schemas.ts", "sha": "91e51d6ce67fbc3cd5199f352ab023c77c42107e312ed11dcf7c23b5f1958edc" },
+      { "cmd": "sed -n '3386,3842p' src/v4/core/schemas.ts", "sha": "e3b7d85fac9ec6e80552602393c96d50434b5cefdbd6b4cfcb01faedc4611a7b" },
+      { "cmd": "cat src/v4/core/standard-schema.ts", "sha": "a735603c641e08e97ac18157e4a427334ed7026ecc49ddb8abd8e3fc8d841294" },
+      { "cmd": "sed -n '1,744p' src/v4/core/to-json-schema.ts", "sha": "9e5b1d789f6c52d28b84fbc78a451a43eeaff3b83f3cf9d0bbb3bef60e064d4c" },
+      { "cmd": "sed -n '745,977p' src/v4/core/to-json-schema.ts", "sha": "2059511ba88e03cfd95b0d6ae3010cbd68ad96c64e634040f136e8ad112541cd" },
+      { "cmd": "cat src/v4/core/versions.ts src/v4/core/zsf.ts src/v4/index.ts src/v4/locales/ar.ts src/v4/locales/az.ts src/v4/locales/be.ts src/v4/locales/ca.ts", "sha": "8dd13cabed1d81e0fd027e5f178a358afd90a3cb57b6e780bec61089ea9de21e" }
+    ]
+  },
+  "lodash": {
+    "version": "4.17.21",
+    "url": "https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz",
+    "sha256": "6a087ac9e5702a0c9d60fbcd48696012646ec8df1491dea472b150e79fcaf804",
+    "symbols": [
+      {
+        "path": "lodash.js",
+        "key": "reIsBinary",
+        "line": 198,
+        "expected": "var reIsBinary = /^0b[01]+$/i;"
+      },
+      {
+        "path": "lodash.js",
+        "key": "WRAP_PARTIAL_RIGHT_FLAG",
+        "line": 50,
+        "expected": "WRAP_PARTIAL_RIGHT_FLAG = 64,"
+      },
+      {
+        "path": "lodash.js",
+        "key": "DEFAULT_TRUNC_OMISSION",
+        "line": 57,
+        "expected": "DEFAULT_TRUNC_OMISSION = '...';"
+      }
+    ],
+    "fn": "baseFindIndex",
+    "fpath": "lodash.js",
+    "declaration": "function baseFindIndex(array, predicate, fromIndex, fromRight) {",
+    "reads": [
+      { "cmd": "sed -n '1,698p' lodash.js", "sha": "5c04a6cf3cdaf9b78cfcef041641b19fbf024829e6e75e7ec1380a821f673835" },
+      { "cmd": "sed -n '699,1576p' lodash.js", "sha": "82b165cb63ab9ebc73665fa36ac6c55989d982defb788dd9a159a6f59b508244" },
+      { "cmd": "sed -n '1577,2429p' lodash.js", "sha": "2ff4c4a4273d0366ea08452069f36e64a8c2281de23c95ce0714f5508b0aa582" },
+      { "cmd": "sed -n '2430,3208p' lodash.js", "sha": "0cd92ffa3a36a98e50291c6887e32c9b9049380745296919a1f95bd72d02c743" },
+      { "cmd": "sed -n '3209,3998p' lodash.js", "sha": "f45d83a4f6c4f7fdd8f26f750f5a47b918d0ab56003b4ac4b7d7b5aed19fe4aa" },
+      { "cmd": "sed -n '3999,4775p' lodash.js", "sha": "58df7efcb5b7b0cba3463a00b67b854572ec76023c3e766efa81b8e1cf210fa6" },
+      { "cmd": "sed -n '4776,5534p' lodash.js", "sha": "825dac4abc461e466220bd31cb41f41c5cb2bd831517f8359e492828d7278034" },
+      { "cmd": "sed -n '5535,6305p' lodash.js", "sha": "8a922083aa564007c4cf8f13e7ad3e0236bf6dae3a2b921eb6242ecd248e3e02" },
+      { "cmd": "sed -n '6306,7124p' lodash.js", "sha": "69212710ae8d696f4890df506c78e657845fdcf8313b411c7e7a29faf04e55bf" },
+      { "cmd": "sed -n '7125,7973p' lodash.js", "sha": "b52cc96d10431105b1fba95f6e62151636a2a1ee76089d4b7101f7da07bab77f" },
+      { "cmd": "sed -n '7974,8774p' lodash.js", "sha": "bb13dd148f92554599dcc642f6c9dc76e83d0cae38dc160a204751933572ea56" },
+      { "cmd": "sed -n '8775,9595p' lodash.js", "sha": "6f4e06b695a1c47058955b4d6d96aa6ef46313c83eb74d86b9b8f3d6624ffc41" },
+      { "cmd": "sed -n '9596,10347p' lodash.js", "sha": "799021e68c472f17ffeacf5008da8e9e06bf8db9e3d0c67771e9589ad6629ca7" },
+      { "cmd": "sed -n '10348,11144p' lodash.js", "sha": "8243fbf1123368f4661fa08c83d37834ed583c27b13a730025202c93f1aa6070" },
+      { "cmd": "sed -n '11145,12077p' lodash.js", "sha": "f677da60960a44f8041d2d032114fc124df95ce7997fffa4e8e464efa09eddcb" },
+      { "cmd": "sed -n '12078,13018p' lodash.js", "sha": "a0b679c7519ce67a0d593a62144feb2b59b3ee586d6c3aa10bd0cdc8aa01f9c1" },
+      { "cmd": "sed -n '13019,13861p' lodash.js", "sha": "a0096f3906993321bb4fc59aa55a6d4f92d87276628fd76cdd1a557586799e8e" },
+      { "cmd": "sed -n '13862,14738p' lodash.js", "sha": "6e2d55263ed28cb24c02d44c12345d728ac50ab5c4df1400b2ba17a6b302657a" },
+      { "cmd": "sed -n '14739,15519p' lodash.js", "sha": "45e210f3bb1b51fe2ff5d3b766fe6f81a1e52f288b33b9adba8a31eefe065bc9" },
+      { "cmd": "sed -n '15520,16453p' lodash.js", "sha": "11d8ee5abfcac08ea3cc3b89218c17861767a95db3364e138e6ce51b101ea511" },
+      { "cmd": "sed -n '16454,17209p' lodash.js", "sha": "ba19dbe70efdd7a205cb3a56910f4355931666843954a83df0105f1558a0af6e" }
+    ]
+  }
+}

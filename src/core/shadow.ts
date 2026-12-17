@@ -19,15 +19,42 @@ import {
   readdirSync,
   readFileSync,
   renameSync,
+  rmdirSync,
+  utimesSync,
   statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { sha256Hex } from "./tokens.js";
-import type { CutRecord, GlobalStats, ProtocolKind, SessionLedger, UsageObservation } from "./types.js";
+import type { CutRecord, DecisionDiagnostics, GlobalStats, ProtocolKind, SessionLedger, UsageObservation } from "./types.js";
 
 const CUTS_LOG_MAX_BYTES = 1024 * 1024; // 1 MiB cap for cuts.jsonl
+
+const RETENTION_DAYS = 30;
+const DAY_MS = 86_400_000;
+const SESSION_FOLDER = /^[0-9a-f]{24}$/;
+const BACKUP_NAME = /^[a-zA-Z0-9._-]+\.txt$/;
+
+interface BackupFile {
+  path: string;
+  size: number;
+  mtimeMs: number;
+}
+
+export interface CleanupReport {
+  days: number;
+  bytes: number;
+  maxBytes: number;
+  files: number;
+  activeLedgers: number;
+  expiredLedgers: number;
+  reclaimableBytes: number;
+  reclaimableFiles: number;
+  removedBytes: number;
+  removedFiles: number;
+  removedLedgers: number;
+}
 
 export interface ShadowWriteResult {
   ok: boolean;
@@ -115,7 +142,8 @@ export function sanitizeSessionId(sessionKey: string): string {
 }
 
 export function generateRefId(prefix = "cut"): string {
-  return `${prefix}_${Date.now().toString(36)}_${randomBytes(4).toString("hex")}`;
+  const bytes = prefix === "cut" || prefix === "agy" ? 16 : 4;
+  return `${prefix}_${Date.now().toString(36)}_${randomBytes(bytes).toString("hex")}`;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -124,6 +152,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function readJsonRecord(path: string): Record<string, unknown> | undefined {
   try {
+    if (!lstatSync(path).isFile()) return undefined;
     const value: unknown = JSON.parse(readFileSync(path, "utf8"));
     return isRecord(value) ? value : undefined;
   } catch {
@@ -136,16 +165,21 @@ function isReplayableCut(value: unknown): value is CutRecord {
     typeof value.spanHash === "string" &&
     typeof value.prevAnchorHash === "string" &&
     typeof value.cardText === "string" &&
+    typeof value.refId === "string" && typeof value.shadowFile === "string" && value.shadowFile === value.refId + ".txt" &&
+    BACKUP_NAME.test(value.shadowFile) &&
+    typeof value.shadowSha256 === "string" && /^[a-f0-9]{64}$/.test(value.shadowSha256) &&
+    typeof value.shadowBytes === "number" && Number.isSafeInteger(value.shadowBytes) && value.shadowBytes >= 0 &&
     typeof value.spanLength === "number" &&
     Number.isInteger(value.spanLength) && value.spanLength > 0;
 }
 
-function readLedgerFile(path: string): SessionLedger | undefined {
+function readLedgerFile(path: string, strict = false): SessionLedger | undefined {
   const ledger = readJsonRecord(path);
   if (!ledger || ledger.version !== 1 || typeof ledger.sessionKey !== "string" ||
     typeof ledger.createdAt !== "string" || typeof ledger.updatedAt !== "string" ||
     !Array.isArray(ledger.cuts)) return undefined;
 
+  if (strict && !ledger.cuts.every(isReplayableCut)) return undefined;
   const { protocol } = ledger;
   if (protocol !== "anthropic" && protocol !== "responses" &&
     protocol !== "chat" && protocol !== "gemini") return undefined;
@@ -162,6 +196,47 @@ function readLedgerFile(path: string): SessionLedger | undefined {
 
 function statNumber(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+/** Persist only numeric scheduling signals and reason codes from host integrations. */
+function normalizeDecision(value: unknown): DecisionDiagnostics | undefined {
+  if (!isRecord(value)) return;
+  const result: DecisionDiagnostics = {};
+  if (typeof value.reason === "string" && /^[a-z0-9-]{1,64}$/.test(value.reason)) result.reason = value.reason;
+  if (typeof value.predictive === "boolean") result.predictive = value.predictive;
+  if (value.cleanupPending === true) result.cleanupPending = true;
+  for (const key of ["total", "window", "growth", "projected", "cooldownRemaining", "keep", "target",
+    "protectedTokens", "eligibleTokens", "plannedSavings", "pendingTokens", "inputMargin", "warmTokens", "cacheRatio", "recallTokens", "after"] as const) {
+    const v = value[key];
+    if (typeof v === "number" && Number.isFinite(v)) result[key] = v;
+  }
+  return result;
+}
+
+// Legacy modifiedRequests includes replay. Only complete new counters can supply
+// a denominator, and rates are always derived from those counters.
+function requestActivity(value: unknown, event?: { newCuts: number; recallTokens?: number }): GlobalStats["activity"] {
+  const raw = isRecord(value) ? value : {};
+  const count = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+  let requests = 0, compactedRequests = 0, recallRequests = 0, recallTokens = 0;
+  if (count(raw.requests) && count(raw.compactedRequests) && count(raw.recallRequests) && count(raw.recallTokens)
+      && raw.compactedRequests <= raw.requests && raw.recallRequests <= raw.requests
+      && raw.recallTokens >= raw.recallRequests && (!!raw.recallTokens === !!raw.recallRequests)) {
+    ({ requests, compactedRequests, recallRequests, recallTokens } = raw);
+  }
+  if (event) {
+    requests++;
+    if (event.newCuts > 0) compactedRequests++;
+    if (count(event.recallTokens) && event.recallTokens > 0) {
+      recallRequests++;
+      recallTokens += event.recallTokens;
+    }
+  }
+  return {
+    requests, compactedRequests, recallRequests, recallTokens,
+    triggerRate: requests ? compactedRequests / requests : null,
+    recallRate: requests ? recallRequests / requests : null,
+  };
 }
 
 function normalizeAgentStats(stats?: Record<string, unknown>): GlobalStats["byAgent"][string] {
@@ -210,92 +285,216 @@ export class ShadowStore {
     return join(this.rootDir, "cuts.jsonl");
   }
 
-  /**
-   * Collect every shadow filename still referenced by any ledger so rotation never deletes active refs.
-   */
-  private collectActiveRefs(): Set<string> {
-    const active = new Set<string>();
-    for (const ledger of this.listLedgers()) {
-      const dir = this.sessionShadowDir(ledger.sessionKey);
-      for (const cut of ledger.cuts) {
-        if (typeof cut.shadowFile === "string" && cut.shadowFile) active.add(join(dir, cut.shadowFile));
-      }
-    }
-    return active;
+  // A batch passes the same protection set to each write. Cache only that
+  // batch's total, invalidated by other writers and never reused for cleanup.
+  private readonly batchTotals = new WeakMap<ReadonlySet<string>, { bytes: number; revision: string }>();
+  private readonly verified = new Map<string, string>();
+  private readonly ledgerVersions = new WeakMap<SessionLedger, string | null>();
+
+  private revision(): string {
+    return join(this.shadowRoot, ".revision");
   }
 
-  /**
-   * Enforce shadowMaxBytes budget before committing a new backup.
-   * Returns false (fail-closed) if enough space cannot be freed without deleting active refs.
-   */
-  private enforceQuota(incomingBytes: number, extraProtected?: ReadonlySet<string>): boolean {
-    if (incomingBytes > this.maxBytes) return false;
-    if (!existsSync(this.shadowRoot)) return true;
-    const files: Array<{ path: string; size: number; mtimeMs: number }> = [];
-    let total = 0;
-
+  // Serialize rotation, explicit cleanup and ledger publication across processes.
+  // A contended writer simply declines the cut. An abandoned owner directory
+  // is recoverable after its process exits, without polling or arbitrary TTLs.
+  private exclusive<T>(operation: () => T): T {
+    const lock = join(this.rootDir, ".shadow-lock");
+    if (!ensurePrivateDir(this.rootDir)) throw new Error("Cannot initialize private storage");
+    if (existsSync(lock)) {
+      if (!lstatSync(lock).isDirectory()) throw new Error("Invalid shadow lock");
+      const [pid] = readdirSync(lock);
+      if (pid !== undefined) {
+        if (!/^[1-9][0-9]*$/.test(pid)) throw new Error("Invalid shadow lock owner");
+        try {
+          process.kill(Number(pid), 0);
+          throw new Error("Shadow storage busy");
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+        }
+        rmdirSync(join(lock, pid));
+      }
+      rmdirSync(lock);
+    }
+    // Publish an already populated directory. Renaming over a non-empty
+    // directory fails atomically even if two processes observed no lock.
+    const staged = lock + "." + process.pid + "." + randomBytes(8).toString("hex");
+    const owner = join(staged, String(process.pid));
+    mkdirSync(staged, { mode: 0o700 });
     try {
-      for (const sessionFolder of readdirSync(this.shadowRoot)) {
-        const sdir = join(this.shadowRoot, sessionFolder);
-        let st;
-        try { st = lstatSync(sdir); } catch { continue; }
-        if (!st.isDirectory() || st.isSymbolicLink()) continue;
-        for (const fname of readdirSync(sdir)) {
-          if (!fname.endsWith(".txt")) continue;
-          const fpath = join(sdir, fname);
-          try {
-            const fst = lstatSync(fpath);
-            if (!fst.isFile() || fst.isSymbolicLink()) continue;
-            files.push({ path: fpath, size: fst.size, mtimeMs: fst.mtimeMs });
-            total += fst.size;
-          } catch {}
+      mkdirSync(owner, { mode: 0o700 });
+      try {
+        renameSync(staged, lock);
+        try {
+          return operation();
+        } finally {
+          renameSync(lock, staged);
+        }
+      } finally {
+        rmdirSync(owner);
+      }
+    } finally {
+      rmdirSync(staged);
+    }
+  }
+
+  private inventory(): BackupFile[] {
+    const files: BackupFile[] = [];
+    if (!existsSync(this.shadowRoot)) return files;
+    if (!lstatSync(this.shadowRoot).isDirectory()) throw new Error("Invalid shadow directory");
+    for (const folder of readdirSync(this.shadowRoot, { withFileTypes: true })) {
+      if (!folder.isDirectory() || !SESSION_FOLDER.test(folder.name)) continue;
+      const dir = join(this.shadowRoot, folder.name);
+      for (const file of readdirSync(dir, { withFileTypes: true })) {
+        if (!file.isFile() || !BACKUP_NAME.test(file.name)) continue;
+        const path = join(dir, file.name);
+        const st = lstatSync(path);
+        if (st.isFile()) files.push({ path, size: st.size, mtimeMs: st.mtimeMs });
+      }
+    }
+    return files;
+  }
+
+  private protection(cutoff: number, extra?: ReadonlySet<string>) {
+    const refs = new Set(extra);
+    const uncertain = new Set<string>();
+    const expired: string[] = [];
+    let active = 0;
+    if (existsSync(this.ledgerRoot)) {
+      if (!lstatSync(this.ledgerRoot).isDirectory()) throw new Error("Invalid ledger directory");
+      for (const file of readdirSync(this.ledgerRoot, { withFileTypes: true })) {
+        if (!/^[0-9a-f]{24}\.json$/.test(file.name)) continue;
+        const id = basename(file.name, ".json");
+        const path = join(this.ledgerRoot, file.name);
+        const ledger = file.isFile() ? readLedgerFile(path, true) : undefined;
+        if (!ledger || sanitizeSessionId(ledger.sessionKey) !== id) {
+          // Without a valid ledger it is unsafe to infer which files are free.
+          uncertain.add(join(this.shadowRoot, id));
+          continue;
+        }
+        if (lstatSync(path).mtimeMs < cutoff) {
+          expired.push(path);
+          continue;
+        }
+        active++;
+        for (const cut of ledger.cuts) {
+          if (typeof cut.shadowFile === "string" && BACKUP_NAME.test(cut.shadowFile)) {
+            refs.add(join(this.shadowRoot, id, cut.shadowFile));
+          }
         }
       }
+    }
+    return { active, expired, protected: (f: BackupFile) => refs.has(f.path) || uncertain.has(dirname(f.path)) };
+  }
+
+  private removeBackup(path: string): void {
+    unlinkSync(path);
+    this.verified.delete(path);
+    const sidecar = path.replace(/\.txt$/, ".meta.json");
+    if (existsSync(sidecar)) unlinkSync(sidecar);
+  }
+
+  /** Preview is strictly read-only. Apply rescans under the writer lock. */
+  cleanup(options: { apply?: boolean; days?: number } = {}): CleanupReport {
+    const days = options.days ?? RETENTION_DAYS;
+    if (!Number.isSafeInteger(days) || days < 1) throw new RangeError("days must be a positive integer");
+    const run = () => {
+      const cutoff = Date.now() - days * DAY_MS;
+      const files = this.inventory();
+      const policy = this.protection(cutoff);
+      const candidates = files.filter(f => f.mtimeMs < cutoff && !policy.protected(f));
+      const report: CleanupReport = {
+        days, bytes: files.reduce((sum, f) => sum + f.size, 0), maxBytes: this.maxBytes, files: files.length,
+        activeLedgers: policy.active, expiredLedgers: policy.expired.length,
+        reclaimableBytes: candidates.reduce((sum, f) => sum + f.size, 0), reclaimableFiles: candidates.length,
+        removedBytes: 0, removedFiles: 0, removedLedgers: 0,
+      };
+      if (options.apply) {
+        for (const path of policy.expired) {
+          unlinkSync(path);
+          report.removedLedgers++;
+        }
+        for (const f of candidates) {
+          this.removeBackup(f.path);
+          report.removedFiles++;
+          report.removedBytes += f.size;
+        }
+      }
+      return report;
+    };
+    return options.apply ? this.exclusive(run) : run();
+  }
+
+  private reserve(incoming: number, extra?: ReadonlySet<string>): boolean {
+    if (incoming > this.maxBytes) return false;
+    const cached = extra && this.batchTotals.get(extra);
+    let total: number;
+    if (cached && readFileSync(this.revision(), "utf8") === cached.revision && cached.bytes + incoming <= this.maxBytes) {
+      total = cached.bytes;
+    } else {
+      const files = this.inventory();
+      total = files.reduce((sum, f) => sum + f.size, 0);
+      if (total + incoming > this.maxBytes) {
+        const policy = this.protection(Date.now() - RETENTION_DAYS * DAY_MS, extra);
+        const reclaimable = files.filter(f => !policy.protected(f));
+        // Check feasibility before deleting anything.
+        if (total + incoming - reclaimable.reduce((sum, f) => sum + f.size, 0) > this.maxBytes) return false;
+        const target = Math.floor(this.maxBytes * 0.8);
+        for (const f of reclaimable.sort((a, b) => a.mtimeMs - b.mtimeMs)) {
+          if (total + incoming <= target) break;
+          this.removeBackup(f.path);
+          total -= f.size;
+        }
+      }
+    }
+    const revision = randomBytes(16).toString("hex");
+    if (!atomicWritePrivateFile(this.revision(), revision)) return false;
+    if (extra) this.batchTotals.set(extra, { bytes: total + incoming, revision });
+    return true;
+  }
+
+  /** Only pass paths written by an unpublished batch, never the session's existing references. */
+  discardBackups(paths: ReadonlySet<string>): boolean {
+    if (!paths.size) return true;
+    try {
+      return this.exclusive(() => {
+        for (const path of paths) {
+          const dir = dirname(path);
+          if (dirname(dir) !== this.shadowRoot || !SESSION_FOLDER.test(basename(dir)) ||
+            !BACKUP_NAME.test(basename(path))) return false;
+          if (!existsSync(path)) continue;
+          if (!lstatSync(this.shadowRoot).isDirectory() || !lstatSync(dir).isDirectory() || !lstatSync(path).isFile()) return false;
+          this.removeBackup(path);
+        }
+        return true;
+      });
     } catch {
       return false;
     }
-
-    if (total + incomingBytes <= this.maxBytes) return true;
-
-    const activeRefs = this.collectActiveRefs();
-    if (extraProtected) {
-      for (const p of extraProtected) activeRefs.add(p);
-    }
-    // Feasibility check BEFORE deleting anything: never evict old backups if incoming still cannot fit
-    let activeTotal = 0;
-    for (const f of files) {
-      if (activeRefs.has(f.path)) activeTotal += f.size;
-    }
-    if (activeTotal + incomingBytes > this.maxBytes) return false;
-
-    const targetBytes = Math.floor(this.maxBytes * 0.8);
-    // Evict oldest unreferenced backups first
-    files.sort((a, b) => a.mtimeMs - b.mtimeMs);
-    for (const f of files) {
-      if (total + incomingBytes <= targetBytes) break;
-      if (activeRefs.has(f.path)) continue;
-      try {
-        unlinkSync(f.path);
-        const metaPath = f.path.replace(/\.txt$/, ".meta.json");
-        if (existsSync(metaPath)) {
-          try { unlinkSync(metaPath); } catch {}
-        }
-        total -= f.size;
-      } catch {}
-    }
-
-    return total + incomingBytes <= this.maxBytes;
   }
 
-  /**
-   * Verify that a session's shadow backup file is still present and readable as a regular file.
-   */
-  hasBackup(sessionKey: string, fileName: string | undefined): boolean {
-    if (!fileName || !/^[a-zA-Z0-9._-]+$/.test(fileName)) return false;
-    const fullPath = join(this.sessionShadowDir(sessionKey), fileName);
+  /** Cache successful hashes for unchanged files only. No archived content stays in memory. */
+  hasBackup(sessionKey: string, fileName: string | undefined, hash?: string, bytes?: number): boolean {
+    if (!fileName || !BACKUP_NAME.test(fileName)) return false;
+    const dir = this.sessionShadowDir(sessionKey);
+    const path = join(dir, fileName);
     try {
-      const st = lstatSync(fullPath);
-      return st.isFile() && !st.isSymbolicLink();
+      if (!lstatSync(this.shadowRoot).isDirectory() || !lstatSync(dir).isDirectory()) return false;
+      const st = lstatSync(path, { bigint: true });
+      if (!st.isFile() || (bytes !== undefined && Number(st.size) !== bytes)) return false;
+      const sidecar = path.replace(/\.txt$/, ".meta.json");
+      const metaStat = lstatSync(sidecar, { bigint: true });
+      if (!metaStat.isFile()) return false;
+      const stamp = [st.dev, st.ino, st.ctimeNs, st.mtimeNs, st.size, hash,
+        metaStat.ino, metaStat.ctimeNs, metaStat.mtimeNs, metaStat.size].join("/");
+      if (this.verified.get(path) === stamp) return true;
+      const meta = readJsonRecord(sidecar);
+      if (!meta || meta.sessionKey !== basename(dir) || meta.refId !== basename(fileName, ".txt") ||
+        meta.bytes !== Number(st.size) || (hash !== undefined && hash !== meta.sha256) ||
+        sha256Hex(readFileSync(path)) !== meta.sha256) return false;
+      if (this.verified.size >= 1024) this.verified.delete(this.verified.keys().next().value!);
+      this.verified.set(path, stamp);
+      return true;
     } catch {
       return false;
     }
@@ -317,116 +516,106 @@ export class ShadowStore {
     const dir = this.sessionShadowDir(sessionKey);
     const fullPath = join(dir, fileName);
 
-    if (!ensurePrivateDir(this.rootDir) || !ensurePrivateDir(this.shadowRoot) || !ensurePrivateDir(dir)) {
-      return {
-        ok: false,
-        refId,
-        fileName,
-        fullPath,
-        sha256: expectedHash,
-        bytes: buf.byteLength,
-        error: "failed to initialize private shadow directory (0700)",
-      };
-    }
+    const result = { refId, fileName, fullPath, sha256: expectedHash, bytes: buf.byteLength };
+    const fail = (error: string) => ({ ...result, ok: false, error });
+    if (!sessionKey || !BACKUP_NAME.test(fileName)) return fail("invalid backup reference");
 
-    if (!this.enforceQuota(buf.byteLength, extraProtected)) {
-      return {
-        ok: false,
-        refId,
-        fileName,
-        fullPath,
-        sha256: expectedHash,
-        bytes: buf.byteLength,
-        error: "shadow quota exceeded and active backups cannot be evicted",
-      };
-    }
-
-    if (!atomicWritePrivateFile(fullPath, buf)) {
-      return {
-        ok: false,
-        refId,
-        fileName,
-        fullPath,
-        sha256: expectedHash,
-        bytes: buf.byteLength,
-        error: "atomic backup write failed",
-      };
-    }
-
-    // Read-back SHA-256 verification
     try {
-      const readBack = readFileSync(fullPath);
-      if (readBack.byteLength !== buf.byteLength || sha256Hex(readBack) !== expectedHash) {
-        try { unlinkSync(fullPath); } catch {}
-        return {
-          ok: false,
-          refId,
-          fileName,
-          fullPath,
-          sha256: expectedHash,
-          bytes: buf.byteLength,
-          error: "backup read-back SHA-256 mismatch",
-        };
-      }
+      const sidecar = JSON.stringify({
+        createdAt: new Date().toISOString(), ...meta,
+        refId, sessionKey: sanitizeSessionId(sessionKey), sha256: expectedHash, bytes: buf.byteLength,
+      });
+      return this.exclusive(() => {
+        if (!ensurePrivateDir(this.shadowRoot) || !ensurePrivateDir(dir)) return fail("invalid shadow directory");
+        if (existsSync(fullPath)) return fail("duplicate backup reference");
+        if (!this.reserve(buf.byteLength, extraProtected)) return fail("shadow quota exceeded or unavailable");
+        if (!atomicWritePrivateFile(fullPath, buf)) return fail("atomic backup write failed");
+        if (!atomicWritePrivateFile(join(dir, refId + ".meta.json"), sidecar) ||
+          !this.hasBackup(sessionKey, fileName, expectedHash, buf.byteLength)) {
+          this.removeBackup(fullPath);
+          return fail("backup verification or metadata write failed");
+        }
+        return { ...result, ok: true };
+      });
     } catch {
-      return {
-        ok: false,
-        refId,
-        fileName,
-        fullPath,
-        sha256: expectedHash,
-        bytes: buf.byteLength,
-        error: "backup read-back failed",
-      };
+      return fail("shadow storage busy or unavailable");
     }
+  }
 
-    const metaPath = join(dir, `${refId}.meta.json`);
-    atomicWritePrivateFile(
-      metaPath,
-      JSON.stringify(
-        {
-          refId,
-          sessionKey: sanitizeSessionId(sessionKey),
-          sha256: expectedHash,
-          bytes: buf.byteLength,
-          createdAt: new Date().toISOString(),
-          ...meta,
-        },
-        null,
-        2,
-      ),
-    );
+  /** Bound the read before loading data. Both sidecar and content must match the requested session. */
+  readVerifiedBackup(sessionKey: string, refId: string, maxBytes: number):
+      { body: string; meta: Record<string, unknown> } | undefined {
+    if (!sessionKey || !refId || !BACKUP_NAME.test(refId + ".txt") ||
+      !Number.isSafeInteger(maxBytes) || maxBytes < 1) return;
+    return this.readArchive(this.sessionShadowDir(sessionKey), refId, maxBytes);
+  }
 
-    return {
-      ok: true,
-      refId,
-      fileName,
-      fullPath,
-      sha256: expectedHash,
-      bytes: buf.byteLength,
-    };
+  private readArchive(dir: string, refId: string, maxBytes: number) {
+    try {
+      if (!lstatSync(this.shadowRoot).isDirectory() || !lstatSync(dir).isDirectory()) return;
+      const path = join(dir, refId + ".txt");
+      const st = lstatSync(path);
+      if (!st.isFile() || st.size > maxBytes) return;
+      const meta = readJsonRecord(join(dir, refId + ".meta.json"));
+      if (!meta || meta.refId !== refId || meta.sessionKey !== basename(dir) || meta.bytes !== st.size) return;
+      const buf = readFileSync(path);
+      if (buf.byteLength !== st.size || meta.sha256 !== sha256Hex(buf)) return;
+      return { body: buf.toString("utf8"), meta };
+    } catch {
+      return;
+    }
   }
 
   readLedger(sessionKey: string, protocol: ProtocolKind): SessionLedger {
-    const ledger = readLedgerFile(this.ledgerPath(sessionKey));
-    if (ledger?.sessionKey === sessionKey && ledger.protocol === protocol) return ledger;
+    const path = this.ledgerPath(sessionKey);
+    const ledger = readLedgerFile(path);
+    if (ledger?.sessionKey === sessionKey && ledger.protocol === protocol) {
+      // Replay is activity even if no new cut was saved. Keep the JSON timestamp
+      // as the last commit, and lease via mtime at most once per hour.
+      try {
+        if (Date.now() - lstatSync(path).mtimeMs >= DAY_MS / 24) {
+          this.exclusive(() => {
+            const now = new Date();
+            if (lstatSync(path).isFile()) utimesSync(path, now, now);
+          });
+        }
+        this.ledgerVersions.set(ledger, sha256Hex(JSON.stringify(ledger)));
+        return ledger;
+      } catch {
+        // Never replay stale refs if a concurrent cleanup claimed this ledger.
+      }
+    }
     const now = new Date().toISOString();
-    return {
-      version: 1,
-      sessionKey,
-      protocol,
-      createdAt: now,
-      updatedAt: now,
-      cuts: [],
-    };
+    const empty: SessionLedger = { version: 1, sessionKey, protocol, createdAt: now, updatedAt: now, cuts: [] };
+    this.ledgerVersions.set(empty, null);
+    return empty;
   }
 
   saveLedger(ledger: SessionLedger): boolean {
-    ledger.updatedAt = new Date().toISOString();
-    return atomicWritePrivateFile(
-      this.ledgerPath(ledger.sessionKey),
-      JSON.stringify(ledger, null, 2),
-    );
+    try {
+      return this.exclusive(() => {
+        // A concurrent compaction or cleanup must not be overwritten by a stale request.
+        const path = this.ledgerPath(ledger.sessionKey);
+        const expected = this.ledgerVersions.get(ledger);
+        if (expected !== undefined) {
+          const current = readLedgerFile(path);
+          if ((current ? sha256Hex(JSON.stringify(current)) : null) !== expected) return false;
+        }
+        // Recheck under the rotation lock, including earlier cards in this batch.
+        if (ledger.cuts.some(c => !this.hasBackup(ledger.sessionKey, c.shadowFile, c.shadowSha256, c.shadowBytes))) {
+          return false;
+        }
+        const updatedAt = new Date().toISOString();
+        const ok = atomicWritePrivateFile(path, JSON.stringify({ ...ledger, updatedAt }, null, 2));
+        if (ok) {
+          ledger.updatedAt = updatedAt;
+          this.ledgerVersions.set(ledger, sha256Hex(JSON.stringify(ledger)));
+        }
+        return ok;
+      });
+    } catch {
+      return false;
+    }
   }
 
   listLedgers(): SessionLedger[] {
@@ -444,7 +633,7 @@ export class ShadowStore {
   }
 
   /** List metadata sidecars across sessions without loading archived text. */
-  listRecentRefs(limit = 20): ShadowRefMetadata[] {
+  listRecentRefs(limit = 20, scope?: string): ShadowRefMetadata[] {
     let sessions;
     try {
       sessions = readdirSync(this.shadowRoot, { withFileTypes: true });
@@ -454,7 +643,8 @@ export class ShadowStore {
 
     const refs: Array<{ ref: ShadowRefMetadata; timestamp: number }> = [];
     for (const session of sessions) {
-      if (!session.isDirectory()) continue;
+      if (!session.isDirectory() || !SESSION_FOLDER.test(session.name) ||
+        (scope !== undefined && sanitizeSessionId(scope) !== session.name)) continue;
       const dir = join(this.shadowRoot, session.name);
       let files;
       try {
@@ -468,7 +658,7 @@ export class ShadowStore {
         const meta = readJsonRecord(join(dir, file.name));
         if (!meta) continue;
         const { refId, sessionKey, protocol, agent, originalTokens, bytes, createdAt } = meta;
-        if (typeof refId !== "string" || typeof sessionKey !== "string" ||
+        if (typeof refId !== "string" || typeof sessionKey !== "string" || sessionKey !== session.name ||
           typeof bytes !== "number" || !Number.isFinite(bytes) || typeof createdAt !== "string") continue;
         const timestamp = Date.parse(createdAt);
         if (!Number.isFinite(timestamp)) continue;
@@ -504,13 +694,14 @@ export class ShadowStore {
     }
 
     let foundPath: string | null = null;
-    if (query.sessionKey) {
+    if (query.sessionKey !== undefined) {
       const candidate = join(this.sessionShadowDir(query.sessionKey), `${refId}.txt`);
       if (existsSync(candidate)) foundPath = candidate;
     } else if (existsSync(this.shadowRoot)) {
       // Locate exact refId across session subdirectories (refIds contain random entropy)
       try {
         for (const folder of readdirSync(this.shadowRoot)) {
+          if (!SESSION_FOLDER.test(folder)) continue;
           const candidate = join(this.shadowRoot, folder, `${refId}.txt`);
           if (existsSync(candidate)) {
             foundPath = candidate;
@@ -529,17 +720,11 @@ export class ShadowStore {
       };
     }
 
-    let raw: string;
-    try {
-      const st = lstatSync(foundPath);
-      if (st.isSymbolicLink() || !st.isFile()) {
-        return { ok: false, status: "unreadable", refId, message: "Refusing non-regular backup file" };
-      }
-      raw = readFileSync(foundPath, "utf8");
-    } catch {
-      return { ok: false, status: "unreadable", refId, message: "Failed to read backup file" };
+    const archive = this.readArchive(dirname(foundPath), refId, Number.MAX_SAFE_INTEGER);
+    if (!archive) {
+      return { ok: false, status: "unreadable", refId, message: "Backup failed integrity check" };
     }
-
+    const raw = archive.body;
     const lines = raw.split("\n");
     const totalLines = lines.length;
     const limit = Math.max(1, Math.min(400, query.limit ?? 120));
@@ -587,6 +772,8 @@ export class ShadowStore {
     const stats = readJsonRecord(this.statsPath());
     const agents = isRecord(stats?.byAgent) ? Object.entries(stats.byAgent) : [];
     return {
+      lastDecision: normalizeDecision(stats?.lastDecision),
+      activity: requestActivity(stats?.activity),
       totalRequests: statNumber(stats?.totalRequests),
       modifiedRequests: statNumber(stats?.modifiedRequests),
       totalNewCuts: statNumber(stats?.totalNewCuts),
@@ -605,6 +792,7 @@ export class ShadowStore {
   }
 
   recordRequestStats(evt: {
+    decision?: DecisionDiagnostics;
     agent?: string;
     modified: boolean;
     newCuts: number;
@@ -615,6 +803,12 @@ export class ShadowStore {
   }): void {
     const stats = this.readStats();
     const agentKey = evt.agent || "unknown";
+    // Only integrations reporting every decision supply an unbiased request
+    // count. The AGY tool hook records successful replacements alone.
+    if (evt.decision) {
+      stats.lastDecision = normalizeDecision(evt.decision);
+      stats.activity = requestActivity(stats.activity, { newCuts: evt.newCuts, recallTokens: stats.lastDecision?.recallTokens });
+    }
     stats.totalRequests += 1;
     if (evt.modified) stats.modifiedRequests += 1;
     stats.totalNewCuts += evt.newCuts;

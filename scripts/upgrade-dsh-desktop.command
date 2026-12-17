@@ -24,5 +24,7 @@ echo "原配置备份在 $backup"
 # pnpm keeps a file: reference. Keep that file independent of the build directory.
 cp "$archive" "$backup/$package-$version.tgz"
 "$cli" plugin --profile desktop add --registry https://registry.npmjs.org/ --ignore-scripts "$backup/$package-$version.tgz"
-tar -xOf "$archive" package/dist/index.js | cmp - "$profile/node_modules/$package/dist/index.js"
+for entry in package.json dist/index.js dist/client.js; do
+  tar -xOf "$archive" "package/$entry" | cmp - "$profile/node_modules/$package/$entry"
+done
 echo "Live Compact Pro $version 已安装并校验。请重新打开 DeepSeek Harness。"

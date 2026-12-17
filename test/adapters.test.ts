@@ -100,7 +100,7 @@ describe("MCP Recall & Status Server", () => {
       const saved = store.writeBackup("anthropic:s1", "cut_test_01", body);
       assert.equal(saved.ok, true);
 
-      const listRaw = handleMcpRequest({ jsonrpc: "2.0", id: 1, method: "tools/list" }, store);
+      const listRaw = handleMcpRequest({ jsonrpc: "2.0", id: 1, method: "tools/list" }, store, { allSessions: true });
       assert.ok(listRaw);
       const list = JSON.parse(listRaw);
       assert.equal(list.result.tools.length, 3);
@@ -115,7 +115,7 @@ describe("MCP Recall & Status Server", () => {
             arguments: { ref_id: "cut_test_01", pattern: "SPECIAL_TOKEN" },
           },
         },
-        store,
+        store, { allSessions: true },
       );
       assert.ok(recallRaw);
       const recall = JSON.parse(recallRaw);
@@ -126,7 +126,7 @@ describe("MCP Recall & Status Server", () => {
 
       const statusRaw = handleMcpRequest(
         { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "live_compact_status", arguments: {} } },
-        store,
+        store, { allSessions: true },
       );
       assert.ok(statusRaw);
       assert.ok(statusRaw.includes("shadowDir"));

@@ -14,13 +14,14 @@ import { autoRecall, recallAllowance } from "./auto-recall.js";
 import { AdaptiveCosts, expectedInputSavings, recallReserve } from "./cost.js";
 import { getProtocolAdapter } from "../protocols/index.js";
 import { resolveConfig, type PartialConfigInput } from "./config.js";
-import { planBatch, pressure } from "./continuity.js";
+import { planBatch, schedule } from "./continuity.js";
 import { finishedToolRounds, buildCard, formatShadowBackup, isPinnedMessage, selectNextCut } from "./plan.js";
 import { generateRefId, ShadowStore } from "./shadow.js";
 import { fingerprintObject, modelLabel, resolveEngineMode, sha256Hex } from "./tokens.js";
 import type {
   CanonicalItem,
   CompactOutcome,
+  DecisionDiagnostics,
   CutRecord,
   CutSpan,
   LiveCompactConfig,
@@ -87,6 +88,7 @@ export class LiveCompactEngine {
       newSavedTokens = 0,
     ): CompactOutcome => {
       const compactMs = performance.now() - startedAt;
+      const decision = result.decision ?? { reason: result.skippedReason, total: result.totalTokensBefore };
       if (this.config.enabled) {
         this.store.recordRequestStats({
           agent: meta.agent,
@@ -95,10 +97,10 @@ export class LiveCompactEngine {
           replayedCuts: result.replayedCuts,
           savedTokens: newSavedTokens,
           rewriteTokens: result.rewriteTokens,
-          compactMs,
+          compactMs, decision,
         });
       }
-      return { ...result, compactMs };
+      return { ...result, compactMs, decision };
     };
 
     const adapter = getProtocolAdapter(meta.protocol);
@@ -135,7 +137,7 @@ export class LiveCompactEngine {
     }
 
     const ledger = this.store.readLedger(sessionKey, meta.protocol);
-    const slices: WorkingSlice[] = view.items.map((item) => ({
+    let slices: WorkingSlice[] = view.items.map((item) => ({
       item,
       origStart: item.wireIndex,
       origEnd: item.wireIndex,
@@ -147,6 +149,7 @@ export class LiveCompactEngine {
     const survivingCuts: CutRecord[] = [];
     let replayedCuts = 0;
     let searchFrom = 0;
+    let storageFailure: string | undefined;
 
     for (const cut of ledger.cuts) {
       let matchedStart = -1;
@@ -177,7 +180,8 @@ export class LiveCompactEngine {
       }
 
       // Fail-closed: if the archived backup file is missing, stop replaying cuts that promise recall
-      if (cut.shadowFile && !this.store.hasBackup(sessionKey, cut.shadowFile)) {
+      if (!this.store.hasBackup(sessionKey, cut.shadowFile, cut.shadowSha256, cut.shadowBytes)) {
+        storageFailure = "backup-unavailable";
         break;
       }
 
@@ -234,8 +238,13 @@ export class LiveCompactEngine {
       ? { status:"unpriced" } : { ...forecast, status:forecast.warming ? "warming" : "active" };
     const ratio = engineMode === "cloud" ? forecast?.effectiveRatio ?? this.config.cacheReadRatio : undefined;
     const automatic = meta.protocol === "responses" && (dynamic ? this.adaptiveRecall : this.config.autoRecall);
-    const hasRecallTool = automatic && Array.isArray(body.tools) &&
-      body.tools.some(tool => typeof tool?.name === "string" && tool.name.endsWith("live_compact_recall"));
+    const hasRecallTool = Array.isArray(body.tools) && body.tools.some(tool => {
+      const names = [tool?.name, tool?.function?.name];
+      if (Array.isArray(tool?.functionDeclarations)) {
+        for (const fn of tool.functionDeclarations) names.push(fn?.name);
+      }
+      return names.some(name => typeof name === "string" && name.endsWith("live_compact_recall"));
+    });
     let cacheDecision: CompactOutcome["cacheDecision"];
     let firstNewCutIndex: number | undefined;
     let newCuts = 0;
@@ -247,17 +256,25 @@ export class LiveCompactEngine {
     const previousCut = ledger.cuts.at(-1);
     const initialItems = slices.map(s => s.item);
     const initialTotal = view.overheadTokens + initialItems.reduce((sum, it) => sum + it.tokens, 0);
-    const policy = cfg.continuity ? pressure(cfg, initialTotal, meta.contextWindow ?? meta.prices?.contextWindow,
+    const evaluation = cfg.continuity ? schedule(cfg, initialTotal, meta.contextWindow ?? meta.prices?.contextWindow,
       previousCut?.committedRounds === undefined ? Infinity : originalRounds - previousCut.committedRounds,
-      previousCut?.highWater) : undefined;
-    const batch = policy && (!adaptive || adaptive.status === "active")
+      previousCut?.highWater, initialItems, { modelWindow: cfg.adaptive }) : undefined;
+    const policy = evaluation?.policy;
+    const decision: DecisionDiagnostics = evaluation?.diagnostics ?? { total: initialTotal };
+    // A confirmed window approaching exhaustion takes precedence over an
+    // automatic price forecast. Never infer urgency from the fallback size.
+    const knownWindow = cfg.contextWindow ?? meta.contextWindow ?? meta.prices?.contextWindow;
+    const rescue = dynamic && Number.isSafeInteger(knownWindow) && knownWindow! > 0 &&
+      (policy?.high || decision.predictive);
+    const waitingForPrice = !rescue && adaptive && adaptive.status !== "active";
+    const batch = policy && !waitingForPrice
       ? planBatch(initialItems, cfg, policy, text => adapter.estimateCheckpointTokens(text),
-          "cut", automatic && !hasRecallTool)
+          "cut", !hasRecallTool, undefined, evaluation?.diagnostics)
       : [];
     // Price the complete batch before committing the first card. Only its earliest
     // replacement invalidates a cached suffix. Each card has its own recall reserve.
     const withinBudget = (start: number, gains: number[], total: number) => {
-      if (ratio === undefined) return true;
+      if (ratio === undefined || rescue) return true;
       const previous = this.prefixes.get(prefixKey);
       const end = previous && previous.length <= initialItems.length &&
         previous.hash === computeSpanHash(initialItems, 0, previous.length - 1) ? previous.length : initialItems.length;
@@ -281,6 +298,7 @@ export class LiveCompactEngine {
         originalTokens: span.tokens, cardTokens,
       }, inFlightBackups);
       if (backup.ok) inFlightBackups.add(backup.fullPath);
+      else storageFailure = backup.error?.includes("quota") ? "backup-quota" : "backup-write-failed";
       return backup;
     };
     // A partial batch can fall below the minimum gain. Verify the entire set first.
@@ -289,14 +307,20 @@ export class LiveCompactEngine {
     for (const cut of batch) {
       const backup = archive(cut, cut.refId, cut.cardTokens);
       if (!backup.ok) {
+        if (!this.store.discardBackups(inFlightBackups)) decision.cleanupPending = true;
+        inFlightBackups.clear();
         batch.length = 0;
         break;
       }
       verified.set(cut.refId, backup);
     }
+    const logs: Record<string, unknown>[] = [];
+    // Splicing the working array must not change the last durable replay state.
+    const replay = slices;
+    if (batch.length || !cfg.continuity) slices = slices.slice();
     let removed = 0;
     for (let attempt = 0; attempt < (cfg.continuity ? batch.length : cfg.maxCutsPerTurn); attempt += 1) {
-      if (adaptive && adaptive.status !== "active") break;
+      if (waitingForPrice) break;
       const currentItems = slices.map((s) => s.item);
       const currentTotal =
         view.overheadTokens + currentItems.reduce((acc, it) => acc + it.tokens, 0);
@@ -332,7 +356,7 @@ export class LiveCompactEngine {
         refId,
         pointerOnly: candidate.pointerOnly,
         taskText,
-        localRecallOnly: automatic && !hasRecallTool,
+        localRecallOnly: !hasRecallTool,
       });
 
       if (!card.ok || !card.text) {
@@ -411,7 +435,7 @@ export class LiveCompactEngine {
       newCuts += 1;
       newSavedTokens += savedTokens;
 
-      this.store.appendCutLog({
+      logs.push({
         sessionKey,
         protocol: meta.protocol,
         agent: meta.agent ?? "unknown",
@@ -426,8 +450,16 @@ export class LiveCompactEngine {
       });
     }
 
-    if (ledgerDirty) {
-      this.store.saveLedger(ledger);
+    const incompleteBatch = cfg.continuity && newCuts !== batch.length;
+    if (incompleteBatch || (ledgerDirty && !this.store.saveLedger(ledger))) {
+      storageFailure = incompleteBatch ? "incomplete-batch" : "ledger-write-failed";
+      if (!this.store.discardBackups(inFlightBackups)) decision.cleanupPending = true;
+      slices = replay;
+      ledger.cuts.length = replayedCuts;
+      newCuts = newSavedTokens = 0;
+      firstNewCutIndex = undefined;
+    } else {
+      for (const entry of logs) this.store.appendCutLog(entry);
     }
 
     // ── Phase C: Wire Reconstruction ─────────────────────────────────────────
@@ -454,6 +486,13 @@ export class LiveCompactEngine {
     const totalAfter =
       autoRecallTokens + view.overheadTokens + slices.reduce((acc, s) => acc + s.item.tokens, 0);
     const totalSavedThisRequest = Math.max(0, totalBefore - totalAfter);
+    decision.after = totalAfter;
+    decision.recallTokens = autoRecallTokens;
+    decision.reason = newCuts ? "compacted" : storageFailure ??
+      (waitingForPrice ? "adaptive-" + adaptive.status
+        : cacheDecision?.deferred ? "cache-cost" : decision.reason ??
+          (initialTotal < cfg.minTokens ? "below-min-tokens"
+            : initialTotal >= cfg.stopTokens ? "above-stop-line" : "no-eligible-span"));
     const modified = replacements.length > 0;
     const outputBody = modified ? adapter.applyCuts(body, view, replacements) : body;
 
@@ -483,14 +522,8 @@ export class LiveCompactEngine {
         rewriteTokens,
         totalTokensBefore: totalBefore,
         totalTokensAfter: totalAfter,
-        skippedReason: modified
-          ? undefined
-          : adaptive && adaptive.status !== "active" ? "adaptive-" + adaptive.status
-          : totalBefore < this.config.minTokens
-            ? "below-min-tokens"
-            : totalBefore >= this.config.stopTokens
-              ? "above-stop-line"
-              : cacheDecision?.deferred ? "cache-cost" : "no-eligible-span",
+        decision,
+        skippedReason: modified ? undefined : decision.reason,
       },
       newSavedTokens,
     );

@@ -27,7 +27,7 @@ export {
 export { onRequest, onResponse } from "./adapters/magpie.hooks.js";
 export { processAgyPostToolUse, runAgyHookFromStdin } from "./adapters/agy-hook.js";
 export { createLiveCompactProxy } from "./proxy/server.js";
-export { handleMcpRequest, startMcpStdioServer } from "./mcp/server.js";
+export { handleMcpRequest, startMcpStdioServer, type McpAccess } from "./mcp/server.js";
 export {
   detectClaudeUpstream,
   detectCodexUpstream,

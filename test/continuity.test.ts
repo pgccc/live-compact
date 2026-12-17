@@ -222,3 +222,17 @@ test("when parallel result excerpts omit a tool, its action and reference surviv
     assert.equal(cut.text.split("parallel"+i+".js").length,2);
   }
 });
+
+test("adaptive proxy retains million-window context and protects a confirmed small window during price discovery", t => {
+  const body = history(20);
+  for (const prices of [null, {input:.15, cached:.003, output:.6}]) {
+    const engine = new LiveCompactEngine({shadowDir:setup(t), engine:"cloud"}, {});
+    const meta = {protocol:"responses" as const, model:"cloud/flash", prices};
+    const large = engine.processRequest(body,{...meta, contextWindow:1_048_576});
+    assert.equal(large.newCuts, 0);
+    const tight = engine.processRequest(body,{...meta, contextWindow:110000});
+    assert.ok(tight.newCuts > 0);
+    assert.equal(tight.decision?.reason, "compacted");
+    assert.equal(tight.cacheDecision, undefined);
+  }
+});

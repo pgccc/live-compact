@@ -29,6 +29,7 @@ import type { ModelPrices, UsageObservation } from "./types.js";
 interface Sample {
   completed: number;
   lastInput: number;
+  lastCacheRead?: number;
   reuse: number;
   output: number;
   lastAt: number;
@@ -60,8 +61,15 @@ export class AdaptiveCosts {
     if (this.sessions.size >= 256) this.sessions.delete(this.sessions.keys().next().value!);
     this.sessions.set(key, {
       completed:(previous?.completed ?? 0)+1, lastInput:input, reuse,
+      lastCacheRead: cached !== undefined && Number.isSafeInteger(cached) && cached >= 0 && cached <= input
+        ? cached : undefined,
       output:0.75 * (previous?.output ?? 256) + 0.25 * output, lastAt:Date.now(),
     });
+  }
+
+  /** Only the last measured cache read, never the optimistic reuse prior. */
+  cachedPrefix(key: string): number {
+    return this.recent(key)?.lastCacheRead ?? 0;
   }
 
   forecast(key: string, prices: ModelPrices) {

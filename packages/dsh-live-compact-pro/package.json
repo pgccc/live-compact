@@ -1,17 +1,24 @@
 {
   "name": "dsh-live-compact-pro",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "description": "Live Compact Pro · 本地压缩旧工具输出，保留近期步骤，按需回查原文。Native tool history compaction for DeepSeek Harness.",
   "license": "MIT",
   "author": "pgccc",
   "type": "module",
   "main": "./dist/index.js",
-  "exports": { ".": "./dist/index.js", "./package.json": "./package.json", "./locale/*.json": "./locale/*.json" },
-  "files": ["dist/index.js", "dist/LICENSE", "cordis.patch.yml", "icon.svg", "locale/*.json"],
+  "exports": { ".": "./dist/index.js", "./client": "./dist/client.js", "./package.json": "./package.json", "./locale/*.json": "./locale/*.json" },
+  "files": ["dist/index.js", "dist/client.js", "dist/LICENSE", "cordis.patch.yml", "icon.svg", "locale/*.json"],
   "icon": "icon.svg",
   "keywords": ["dsh-plugin", "deepseek-harness", "compaction", "live-compact"],
   "engines": { "dsh": ">=0.3.0-rc.1", "node": ">=22.19" },
-  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } },
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "inject": ["@deepseek-ai/dsh-client-ui-commands", "@deepseek-ai/dsh-client-ui-layout", "@deepseek-ai/dsh-client-ui-renderer"],
+      "external": ["react", "@deepseek-ai/dsh-client-store", "@deepseek-ai/dsh-client-ui-primitives/client"]
+    }
+  },
   "peerDependencies": {
     "@deepseek-ai/dsh-llm": ">=0.3.0-rc.1",
     "@deepseek-ai/dsh-compaction": ">=0.3.0-rc.1",

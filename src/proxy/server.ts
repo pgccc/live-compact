@@ -253,6 +253,7 @@ function compactHeaders(outcome?: CompactOutcome): Record<string, string> {
     : skippedReason ? `skipped:${skippedReason}` : "passthrough";
   return {
     "x-live-compact-status": status,
+    ...(outcome?.decision?.reason ? { "x-live-compact-decision": outcome.decision.reason } : {}),
     ...(outcome?.adaptive ? {"x-live-compact-adaptive": outcome.adaptive.status} : {}),
     ...(outcome?.cacheDecision ? {
       "x-live-compact-cache-decision": outcome.cacheDecision.deferred ? "defer" : "allow",
@@ -288,6 +289,7 @@ export function createLiveCompactProxy(options: ProxyServerOptions = {}): {
           version: VERSION,
           enabled: engine.config.enabled,
           continuity: engine.config.continuity,
+          predictive: engine.config.predictive,
           contextWindow: engine.config.contextWindow,
           cooldownSteps: engine.config.cooldownSteps,
           batchMinSavings: engine.config.batchMinSavings,

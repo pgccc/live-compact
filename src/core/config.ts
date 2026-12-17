@@ -5,6 +5,7 @@ import type { EngineMode, LiveCompactConfig } from "./types.js";
 export const DEFAULT_CONFIG: LiveCompactConfig = {
   enabled: true,
   continuity: true,
+  predictive: true,
   cooldownSteps: 10,
   batchMinSavings: 8_000,
   minTokens: 20_000,
@@ -86,6 +87,7 @@ function parseAgents(value: unknown): string[] | undefined {
 export interface PartialConfigInput {
   enabled?: unknown;
   continuity?: unknown;
+  predictive?: unknown;
   contextWindow?: unknown;
   cooldownSteps?: unknown;
   batchMinSavings?: unknown;
@@ -163,6 +165,7 @@ export function resolveConfig(
 
   return {
     continuity,
+    predictive: parseBool(explicit.predictive) ?? parseBool(env.LIVE_COMPACT_PREDICTIVE) ?? DEFAULT_CONFIG.predictive,
     contextWindow: parsePositiveInt(explicit.contextWindow ?? env.LIVE_COMPACT_CONTEXT_WINDOW),
     cooldownSteps: parsePositiveInt(explicit.cooldownSteps ?? env.LIVE_COMPACT_COOLDOWN_STEPS) ?? DEFAULT_CONFIG.cooldownSteps,
     batchMinSavings: parsePositiveInt(explicit.batchMinSavings ?? env.LIVE_COMPACT_BATCH_MIN_SAVINGS) ?? DEFAULT_CONFIG.batchMinSavings,

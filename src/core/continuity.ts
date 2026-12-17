@@ -3,8 +3,8 @@ import { generateRefId } from "./shadow.js";
 import type { CanonicalItem, CutSpan, LiveCompactConfig } from "./types.js";
 
 export const FALLBACK_WINDOW = 128_000;
-// Limit the working set for routine pruning. The model's actual capacity still
-// determines high pressure, emergency behavior and the protected tail.
+// Static callers retain the old working set. Adaptive hosts with a route-bound
+// capacity use that same window for admission, target size and pressure.
 const ROUTINE_WINDOW = 160_000;
 
 export interface Pressure {
@@ -14,31 +14,112 @@ export interface Pressure {
   largeOnly: boolean;
   minimum: number;
   target: number;
+  /** Savings needed to stay below the high-water mark over the forecast. */
+  relief?: number;
 }
 
-/** Evaluate once per step, after replay. A high-water batch re-arms only at 75%. */
-export function pressure(cfg: LiveCompactConfig, total: number, capacity?: number,
-                         elapsed = Infinity, highWater = false): Pressure | undefined {
+/** Per-request counters only. No tool text, identifiers or task content. */
+export interface ScheduleDiagnostics {
+  total: number;
+  window: number;
+  growth: number;
+  projected: number;
+  cooldownRemaining: number;
+  predictive: boolean;
+  reason?: string;
+  keep?: number;
+  target?: number;
+  protectedTokens?: number;
+  eligibleTokens?: number;
+  plannedSavings?: number;
+}
+
+function windowSize(cfg: LiveCompactConfig, capacity?: number): number {
   const supplied = cfg.contextWindow ?? capacity;
-  const window = supplied && Number.isSafeInteger(supplied) && supplied > 0 ? supplied : FALLBACK_WINDOW;
-  const routineWindow = Math.min(window, ROUTINE_WINDOW);
+  return supplied && Number.isSafeInteger(supplied) && supplied > 0 ? supplied : FALLBACK_WINDOW;
+}
+
+function routineSize(window: number, modelWindow: boolean) {
+  return modelWindow ? window : Math.min(window, ROUTINE_WINDOW);
+}
+
+function gate(cfg: LiveCompactConfig, total: number, routineWindow: number): string | undefined {
+  if (!Number.isFinite(total)) return "invalid-total";
+  if (total < cfg.minTokens) return "below-min-tokens";
+  if (total >= cfg.stopTokens) return "above-stop-line";
+  if (total < routineWindow * .4) return "below-pressure";
+}
+
+/** Cheap host pre-check before deriving history. Cooldown requires the actual growth signal. */
+export function maySchedule(cfg: LiveCompactConfig, total: number, capacity?: number, modelWindow = false): boolean {
+  return gate(cfg, total, routineSize(windowSize(cfg, capacity), modelWindow)) === undefined;
+}
+
+// Derive from the visible history so retries, restarts and forks have no external
+// counter to invalidate. A single unusually large result cannot skew the median.
+function recentGrowth(items: CanonicalItem[]): number {
+  const floor = items.findLastIndex(it => it.isCheckpoint || it.isGenuineUserBoundary);
+  const tail = items.slice(floor + 1);
+  const sample = finishedToolRounds(tail).slice(-3);
+  if (sample.length < 3 || sample.some(r => !Number.isFinite(r.tokens) || r.tokens <= 0 ||
+      !isBalanced(tail, r.start, r.end))) return 0;
+  return sample.map(r => r.tokens).sort((a, b) => a - b)[1]!;
+}
+
+/** Evaluate once per step, after replay. Actual occupancy always determines evidence protection. */
+export function schedule(cfg: LiveCompactConfig, total: number, capacity?: number,
+                         elapsed = Infinity, highWater = false, items: CanonicalItem[] = [],
+                         meter?: { growthScale?: number; recoverOverflow?: boolean; modelWindow?: boolean }):
+                         { policy?: Pressure; diagnostics: ScheduleDiagnostics } {
+  const window = windowSize(cfg, capacity);
+  const diagnostics: ScheduleDiagnostics = {
+    total, window, growth: 0, projected: total, predictive: false,
+    cooldownRemaining: Math.max(0, cfg.cooldownSteps - Math.max(0, elapsed)),
+  };
+  const routineWindow = routineSize(window, !!meter?.modelWindow);
+  const reason = gate(cfg, total, routineWindow);
+  if (reason) return { diagnostics: { ...diagnostics, reason } };
+
   const ratio = total / window;
-  if (!Number.isFinite(total) || total < cfg.minTokens || total >= cfg.stopTokens || total < routineWindow * .4) return;
   const emergency = ratio >= .85;
   const high = ratio >= .75;
-  // A spike from ordinary use can break cooldown once. Sustained pressure
-  // must not turn every subsequent tool result into a new checkpoint.
-  if (highWater && !high) return;
-  if (elapsed < cfg.cooldownSteps && (!emergency || highWater || elapsed < 2)) return;
   const largeOnly = total < routineWindow * .6;
-  // Emergency mode bypasses time, not the requirement for meaningful savings.
+  const growth = cfg.predictive === false ? 0 : Math.ceil(recentGrowth(items) * (meter?.growthScale ?? 1));
+  const projected = total + Math.min(3, cfg.cooldownSteps) * growth;
+  diagnostics.growth = growth;
+  diagnostics.projected = projected;
+  const forecast = growth > 0 && !largeOnly && total < window && projected >= window * .85;
+  // Give the host a margin before overflow. Once a high-pressure batch has
+  // landed, require both a projected overflow and at least half a cooldown.
+  const advance = forecast && (highWater
+    ? projected >= window && elapsed >= Math.max(3, Math.ceil(cfg.cooldownSteps / 2))
+    : projected >= window * .95 && elapsed >= 2);
+  if (highWater && !high && !advance) return { diagnostics: { ...diagnostics, reason: "high-water-wait" } };
+  const cooling = elapsed < cfg.cooldownSteps && (!emergency || highWater || elapsed < 2);
+  // A metered request that already fills the window cannot wait for another
+  // successful reply. Never re-cut the very same step, even on retry.
+  const overflow = meter?.recoverOverflow && total >= window && elapsed >= 1;
+  if (cooling && !advance && !overflow) return { diagnostics: { ...diagnostics, reason: "cooldown" } };
+
   const minimum = high ? Math.max(cfg.chunkMin, Math.min(cfg.batchMinSavings, Math.ceil(window * .05)))
     : cfg.batchMinSavings;
-  return {
-    keep: Math.max(cfg.keepRounds, emergency ? 5 : high ? 8 : largeOnly ? 15 : 10),
-    high, emergency, largeOnly, minimum,
-    target: Math.max(minimum, Math.ceil(total - (high ? window : routineWindow) * .55)),
-  };
+  const keep = Math.max(cfg.keepRounds, emergency ? 5 : high ? 8 : largeOnly ? 15 : 10);
+  const baseline = Math.max(minimum, Math.ceil(total - (high ? window : routineWindow) * .55));
+  const target = forecast ? Math.max(baseline, Math.min(total, Math.ceil(projected - window * .55))) : baseline;
+  const early = advance && (cooling || (highWater && !high));
+  diagnostics.predictive = early || target > baseline;
+  diagnostics.target = target;
+  diagnostics.keep = keep;
+  const relief = high || early
+    ? Math.min(target, Math.max(minimum, Math.floor(projected - window * .75) + 1))
+    : minimum;
+  return { policy: { keep, high: high || early, emergency, largeOnly, minimum, target, relief }, diagnostics };
+}
+
+/** Static policy for consumers without visible history. */
+export function pressure(cfg: LiveCompactConfig, total: number, capacity?: number,
+                         elapsed = Infinity, highWater = false): Pressure | undefined {
+  return schedule(cfg, total, capacity, elapsed, highWater).policy;
 }
 
 const criticalTool = /(?:edit|write|patch|replace|delete|agent|spawn|delegate|send_message|live_compact_recall|update_plan|todo|^wait$)/i;
@@ -90,10 +171,18 @@ export interface PlannedCut extends CutSpan {
  * Price the actual cards before writing backups. A group with too little net gain waits. */
 export function planBatch(items: CanonicalItem[], cfg: LiveCompactConfig, policy: Pressure,
                           estimate: (text: string) => number, prefix: "dsh" | "cut",
-                          localRecallOnly = false, pendingTask?: string): PlannedCut[] {
+                          localRecallOnly = false, pendingTask?: string, diagnostics?: ScheduleDiagnostics): PlannedCut[] {
   const floor = lastCheckpointIndex(items);
   const rounds = finishedToolRounds(items).filter(r => r.start > floor);
-  if (rounds.length <= policy.keep) return [];
+  if (diagnostics) {
+    diagnostics.eligibleTokens = 0;
+    diagnostics.protectedTokens = rounds.reduce((sum, r) => sum + r.tokens, 0);
+    diagnostics.plannedSavings = 0;
+  }
+  if (rounds.length <= policy.keep) {
+    if (diagnostics) diagnostics.reason = rounds.length ? "recent-rounds" : "no-complete-rounds";
+    return [];
+  }
   const boundary = pendingTask ? items.length : items.findLastIndex(it => it.isGenuineUserBoundary);
   const taskText = pendingTask || items[boundary]?.text;
   const recent = items.slice(rounds.at(-policy.keep)!.start);
@@ -112,6 +201,7 @@ export function planBatch(items: CanonicalItem[], cfg: LiveCompactConfig, policy
   // a backlog in order and merge adjacent eligible rounds across noise classes.
   const oldestFirst = policy.high || policy.target >= cfg.chunkMax;
   const groups: Array<CutSpan & { priority: number; required: string }> = [];
+  let excluded = "protected-evidence";
   nextRound: for (const round of rounds.slice(0, -policy.keep)) {
     const { start, end, tokens } = round;
     if (!isBalanced(items, start, end)) continue;
@@ -137,8 +227,16 @@ export function planBatch(items: CanonicalItem[], cfg: LiveCompactConfig, policy
       return active.has(cmd) || (file && read.test(it.toolName ?? "") && taskText?.includes(file));
     })) continue;
     const oversized = tools.some(it => it.tokens > cfg.pointerTokens);
-    if (policy.largeOnly && !(oversized && noisy)) continue;
-    if (tokens > cfg.chunkMax && !oversized) continue;
+    if (diagnostics) diagnostics.protectedTokens! -= tokens;
+    if (policy.largeOnly && !(oversized && noisy)) {
+      excluded = "large-only";
+      continue;
+    }
+    if (tokens > cfg.chunkMax && !oversized) {
+      excluded = "chunk-limit";
+      continue;
+    }
+    if (diagnostics) diagnostics.eligibleTokens! += tokens;
     // Prefer completed tasks, exact duplicate reads, then stale listings and successful logs.
     const priority = oldestFirst ? 0 : (end < boundary ? 0 : 3) + (duplicate ? 0 : noisy ? 1 : 2);
     const last = groups.at(-1);
@@ -157,6 +255,17 @@ export function planBatch(items: CanonicalItem[], cfg: LiveCompactConfig, policy
   let saved = 0;
   for (const group of groups.sort((a,b) => a.priority - b.priority || a.start - b.start)) {
     if (group.tokens < cfg.chunkMin) continue;
+    // Under continuing pressure, filling all slots isn't sufficient. Price
+    // larger candidates until the batch can clear the high-water mark.
+    // Keep the oldest eligible span moving in normal high pressure, since a
+    // later checkpoint permanently seals everything before it.
+    let replace: PlannedCut | undefined;
+    if (planned.length === cfg.maxCutsPerTurn) {
+      const preserveFirst = policy.high && !policy.emergency && saved >= policy.minimum && planned.length > 1;
+      const candidates = preserveFirst ? planned.slice(1) : planned;
+      replace = candidates.reduce((a,b) => a.saved < b.saved ? a : b);
+      if (group.tokens <= replace.saved) continue;
+    }
     const refId = generateRefId(prefix);
     const card = buildCard(items.slice(group.start, group.end + 1), {
       refId, taskText, localRecallOnly, pointerOnly: group.pointerOnly, requiredEvidence: group.required,
@@ -166,16 +275,20 @@ export function planBatch(items: CanonicalItem[], cfg: LiveCompactConfig, policy
     const gain = group.tokens - cardTokens;
     if (gain < cfg.chunkMin) continue;
     // A few isolated small rounds must not permanently block a later large batch.
-    if (planned.length === cfg.maxCutsPerTurn) {
-      const smallest = planned.reduce((a,b) => a.saved < b.saved ? a : b);
-      if (gain <= smallest.saved) continue;
-      saved -= smallest.saved;
-      planned.splice(planned.indexOf(smallest), 1);
+    if (replace) {
+      if (gain <= replace.saved) continue;
+      saved -= replace.saved;
+      planned.splice(planned.indexOf(replace), 1);
     }
     const { start, end, tokens, pointerOnly } = group;
     planned.push({start, end, tokens, pointerOnly, gain, refId, text: card.text, cardTokens, saved: gain});
     saved += gain;
-    if (saved >= policy.target || (saved >= policy.minimum && planned.length === cfg.maxCutsPerTurn)) break;
+    if (saved >= policy.target ||
+        (saved >= (policy.relief ?? policy.minimum) && planned.length === cfg.maxCutsPerTurn)) break;
+  }
+  if (diagnostics) {
+    diagnostics.plannedSavings = saved;
+    if (saved < policy.minimum) diagnostics.reason = groups.length ? "insufficient-savings" : excluded;
   }
   return saved >= policy.minimum ? planned.sort((a,b) => a.start - b.start) : [];
 }

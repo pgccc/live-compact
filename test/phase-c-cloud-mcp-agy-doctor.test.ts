@@ -146,7 +146,7 @@ it("advertises three MCP tools and lists recent backup metadata across sessions"
   const corruptPath = join(store.shadowRoot, sanitizeSessionId(sessionKeys[0]!), "cut_broken.meta.json");
   writeFileSync(corruptPath, "{incomplete");
 
-  const listTools = handleMcpRequest({ id: 1, method: "tools/list" }, store);
+  const listTools = handleMcpRequest({ id: 1, method: "tools/list" }, store, { allSessions: true });
   assert.ok(listTools);
   const tools = JSON.parse(listTools).result.tools;
   assert.deepEqual(tools.map((tool: { name: string }) => tool.name), [
@@ -158,7 +158,7 @@ it("advertises three MCP tools and lists recent backup metadata across sessions"
   const callList = (args: { limit?: number } = {}) => {
     const raw = handleMcpRequest({
       id: 2, method: "tools/call", params: { name: "live_compact_list", arguments: args },
-    }, store);
+    }, store, { allSessions: true });
     assert.ok(raw);
     return JSON.parse(JSON.parse(raw).result.content[0].text);
   };

@@ -19,7 +19,7 @@ import { realpathSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { resolveConfig } from "../core/config.js";
-import { ShadowStore } from "../core/shadow.js";
+import { sanitizeSessionId, ShadowStore } from "../core/shadow.js";
 
 const MAX_LIST_LIMIT = 50;
 
@@ -64,7 +64,7 @@ const TOOL_DEFINITIONS = [
   {
     name: "live_compact_status",
     description:
-      "Inspect Live Compact statistics: total cuts, saved tokens, cache hit rate, and recent session ledgers.",
+      "Inspect Live Compact access scope and statistics available to this session.",
     inputSchema: {
       type: "object",
       properties: {},
@@ -72,7 +72,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "live_compact_list",
-    description: "List recent backup metadata and reference IDs for live_compact_recall, newest first.",
+    description: "List accessible backup metadata and reference IDs for live_compact_recall, newest first.",
     inputSchema: {
       type: "object",
       properties: {
@@ -100,7 +100,13 @@ function formatJsonRpcError(
   return JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } });
 }
 
-export function handleMcpRequest(req: JsonRpcRequest, store: ShadowStore): string | null {
+/** Supplied by the embedding host, never by MCP tool arguments. */
+export type McpAccess = { sessionKey: string } | { allSessions: true } | { cardAccess: true };
+
+export function handleMcpRequest(req: JsonRpcRequest, store: ShadowStore, access?: McpAccess): string | null {
+  const sessionKey = access && "sessionKey" in access ? access.sessionKey.trim() : undefined;
+  const all = access && "allSessions" in access && access.allSessions;
+  const cards = access && "cardAccess" in access && access.cardAccess;
   const id = req.id ?? null;
   const method = req.method || "";
 
@@ -121,7 +127,9 @@ export function handleMcpRequest(req: JsonRpcRequest, store: ShadowStore): strin
   }
 
   if (method === "tools/list") {
-    return formatJsonRpcResult(id, { tools: TOOL_DEFINITIONS });
+    const tools = all || sessionKey ? TOOL_DEFINITIONS : TOOL_DEFINITIONS.filter(t =>
+      t.name === "live_compact_status" || (cards && t.name === "live_compact_recall"));
+    return formatJsonRpcResult(id, { tools });
   }
 
   if (method === "tools/call") {
@@ -135,7 +143,12 @@ export function handleMcpRequest(req: JsonRpcRequest, store: ShadowStore): strin
       const startLine = typeof args.start_line === "number" ? args.start_line : undefined;
       const limit = typeof args.limit === "number" ? args.limit : undefined;
 
-      const res = store.recall({ refId, pattern, startLine, limit });
+      // A non-session-aware host may explicitly opt into bearer references.
+      // Never admit the old short IDs in this mode.
+      if (!all && !sessionKey && !(cards && /^(?:cut|agy)_[a-z0-9]+_[a-f0-9]{32}$/.test(refId))) {
+        return formatJsonRpcResult(id, { isError: true, content: [{ type: "text", text: "No access to this session." }] });
+      }
+      const res = store.recall({ refId, sessionKey, pattern, startLine, limit });
       if (!res.ok) {
         return formatJsonRpcResult(id, {
           isError: true,
@@ -150,9 +163,16 @@ export function handleMcpRequest(req: JsonRpcRequest, store: ShadowStore): strin
     }
 
     if (name === "live_compact_status") {
+      if (!all && !sessionKey) {
+        const scope = cards ? "card" : "unbound";
+        const message = cards ? "Only new high-entropy card IDs can be queried."
+          : "No trusted session binding. Archive access is disabled.";
+        return formatJsonRpcResult(id, { content: [{ type: "text", text: JSON.stringify({ scope, message }) }] });
+      }
       const stats = store.readStats();
-      const ledgers = store.listLedgers().slice(0, 10).map((l) => ({
-        sessionKey: l.sessionKey,
+      const ledgers = store.listLedgers()
+        .filter(l => all || l.sessionKey === sessionKey).slice(0, 10).map((l) => ({
+        sessionKey: sanitizeSessionId(l.sessionKey),
         protocol: l.protocol,
         cuts: l.cuts.length,
         savedTokens: l.cuts.reduce((acc, c) => acc + c.savedTokens, 0),
@@ -169,9 +189,9 @@ export function handleMcpRequest(req: JsonRpcRequest, store: ShadowStore): strin
             type: "text",
             text: JSON.stringify(
               {
-                shadowDir: store.rootDir,
-                cacheHitRate,
-                stats,
+                ...(all ? { shadowDir: store.rootDir, cacheHitRate, stats } : {
+                  scope: "session",
+                }),
                 recentSessions: ledgers,
               },
               null,
@@ -183,11 +203,14 @@ export function handleMcpRequest(req: JsonRpcRequest, store: ShadowStore): strin
     }
 
     if (name === "live_compact_list") {
+      if (!all && !sessionKey) {
+        return formatJsonRpcResult(id, { isError: true, content: [{ type: "text", text: "No session bound." }] });
+      }
       const limit = typeof args.limit === "number" && Number.isFinite(args.limit)
         ? Math.max(1, Math.min(MAX_LIST_LIMIT, Math.trunc(args.limit)))
         : undefined;
       return formatJsonRpcResult(id, {
-        content: [{ type: "text", text: JSON.stringify(store.listRecentRefs(limit), null, 2) }],
+        content: [{ type: "text", text: JSON.stringify(store.listRecentRefs(limit, sessionKey), null, 2) }],
       });
     }
 
@@ -202,13 +225,16 @@ export function startMcpStdioServer(): void {
   const cfg = resolveConfig();
   const store = new ShadowStore(cfg.shadowDir, cfg.shadowMaxBytes);
 
+  const sessionKey = process.env.LIVE_COMPACT_SESSION_KEY?.trim();
+  const access: McpAccess | undefined = sessionKey ? { sessionKey }
+    : process.env.LIVE_COMPACT_MCP_CARD_ACCESS === "true" ? { cardAccess: true } : undefined;
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
   rl.on("line", (line) => {
     const trimmed = line.trim();
     if (!trimmed) return;
     try {
       const req = JSON.parse(trimmed) as JsonRpcRequest;
-      const response = handleMcpRequest(req, store);
+      const response = handleMcpRequest(req, store, access);
       if (response) process.stdout.write(`${response}\n`);
     } catch {
       process.stdout.write(`${formatJsonRpcError(null, -32700, "Parse error")}\n`);

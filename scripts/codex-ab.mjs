@@ -1,5 +1,6 @@
 // One real, paid Codex CLI session, isolated from the user's Codex settings.
 // Requires the pinned public packages described in docs/CODEX_AB.md.
+import { workCase } from "./work-case.mjs";
 import { longCase } from "./long-case.mjs";
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
@@ -15,7 +16,9 @@ assert.ok(model, "Set LIVE_COMPACT_BENCH_MODEL to the exact model ID from the ga
 const upstream = "http://127.0.0.1:3425";
 const [project, arm, duration] = process.argv.slice(2);
 const adaptive = ["vue","d3"].includes(project);
-if (adaptive) assert.ok(["short","long"].includes(duration));
+const work = duration === "work";
+if (work) assert.ok(adaptive);
+if (adaptive) assert.ok(["short","long","work"].includes(duration));
 const long = adaptive || ["moment","jquery"].includes(project);
 assert.ok(long ? ["off","auto"].includes(arm) :
   ["lodash", "axios"].includes(project) && ["off", "on", "legacy"].includes(arm));
@@ -36,6 +39,10 @@ const probes = scenario ? scenario.keys.map(key=>{
   : ["return str.toLowerCase().replace(", "const stack = new Array(", "const tokensRE ="])
   .map(key => source.split("\n").find(line => line.includes(key)).trim());
 const id = randomBytes(6).toString("hex");
+const manifest = work ? readFileSync(join(cwd, "package.json"), "utf8") : undefined;
+const manifestHash = work ? createHash("sha256").update(manifest).digest("hex") : undefined;
+const task = work ? workCase(project, JSON.parse(manifest), id) : undefined;
+let nativeCompactions, scores;
 const root = resolve(adaptive ? ".build/adaptive-"+duration : long ? ".build/long" : ".build/ab", project + "-" + arm + "-" + id);
 const home = join(root, "codex");
 const shadowDir = join(root, "store");
@@ -44,9 +51,16 @@ const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 const catalog = await (await fetch(upstream + "/v1/models")).json();
 const prices = catalog.data.find(m => m.id === model)?.pricing;
 assert.ok(prices, "No pricing found for LIVE_COMPACT_BENCH_MODEL.");
-assert.equal(+prices.prompt, 0.00000015);
-assert.equal(+prices.input_cache_read, 0.000000003);
-assert.equal(+prices.completion, 0.0000006);
+if (work) {
+  for (const key of ["prompt", "input_cache_read", "completion"]) {
+    assert.ok(prices[key] != null && String(prices[key]).trim() && Number.isFinite(+prices[key]) && +prices[key] >= 0);
+  }
+  assert.ok(+prices.prompt > 0 && +prices.input_cache_read <= +prices.prompt);
+} else {
+  assert.equal(+prices.prompt, 0.00000015);
+  assert.equal(+prices.input_cache_read, 0.000000003);
+  assert.equal(+prices.completion, 0.0000006);
+}
 const proxy = createLiveCompactProxy({ port: 0, upstream, compactOptions: adaptive ? { shadowDir, enabled } : {
   shadowDir, enabled, adaptive:false, engine: "cloud", cacheReadRatio: arm === "on" || long ? 0.02 : undefined,
   cachePaybackRequests: long ? 18 : 6, autoRecall: arm === "auto",
@@ -71,17 +85,17 @@ stream_max_retries = 0
 [projects.${JSON.stringify(cwd)}]
 trust_level = "trusted"
 `;
-writeFileSync(join(home, "config.toml"), config + (enabled && !long ? `
+writeFileSync(join(home, "config.toml"), config + (((enabled && !long) || work) ? `
 [mcp_servers.live_compact]
 command = ${JSON.stringify(process.execPath)}
 args = [${JSON.stringify(cli)}, "mcp"]
-env = { LIVE_COMPACT_DIR = ${JSON.stringify(shadowDir)} }
+env = { LIVE_COMPACT_MCP_CARD_ACCESS = "true", LIVE_COMPACT_DIR = ${JSON.stringify(shadowDir)} }
 [mcp_servers.live_compact.tools.live_compact_recall]
 approval_mode = "approve"
 ` : ""));
 const requests = [], turns = [];
 const save = () => writeFileSync(join(root, "result.json"),
-  JSON.stringify({ project, arm, id, hash, model, prices, requests, turns }, null, 2));
+  JSON.stringify({ project, arm, id, hash, model, prices, requests, turns, duration, manifestHash, nativeCompactions, scores }, null, 2));
 let turn = 0;
 const processRequest = proxy.engine.processRequest.bind(proxy.engine);
 const evidence = (items) => probes.map(p => items.some(it => JSON.stringify(it).includes(JSON.stringify(p).slice(1,-1))));
@@ -119,6 +133,10 @@ const prompts = scenario?.prompts(id) ?? [
   "现在做一次精确的源码核对。仅依据本次会话及其已有记录，禁止用 shell、读文件、联网或重新打开项目。"+ questions +
     "每行原样输出，保留转义符和行末标点，无法核实时写 UNKNOWN。只输出三行。"
 ];
+if (work) {
+  prompts[0] = task.constraint + "\n" + prompts[0];
+  prompts.splice(10, 2, ...task.tasks);
+}
 async function runTurn(prompt, session) {
   const args = ["exec", ...(session ? ["resume"] : []), "-m", model, "--json",
     "--skip-git-repo-check", ...(session ? [session] : ["-s", "read-only"]), prompt];
@@ -137,9 +155,18 @@ async function runTurn(prompt, session) {
     .map(i => i.command ?? { tool:i.tool, pattern:i.arguments?.pattern, status:i.status, hit:evidence(i.result?.content?.map(c=>c.text) ?? []) });
   const matches = long ? probes.map(line => text.split("\n").some(out => out.trim() === line)) : evidence([text]);
   const result = { turn, actions, text, matches, usage: events.find(e=>e.type==="turn.completed")?.usage };
+  if (work) {
+    result.commands = items.filter(i => i.type === "command_execution").map(i => ({
+      text: i.command, failed: i.status === "failed" || i.exit_code !== 0,
+    }));
+    result.recalls = items.filter(i => i.type === "mcp_tool_call" && i.tool?.endsWith("live_compact_recall"))
+      .map(i => i.status === "completed" && !i.result?.isError &&
+        i.result?.content?.some(c => /\[live_compact_recall .*lines=[1-9]/.test(c.text)) === true);
+  }
   const [rollout] = globSync("sessions/**/*.jsonl", { cwd:home });
-  const records = readFileSync(join(home, rollout), "utf8").trim().split("\n")
-    .map(l => JSON.parse(l)).filter(r => r.type === "token_usage_record");
+  const log = readFileSync(join(home, rollout), "utf8").trim().split("\n").map(l => JSON.parse(l));
+  const records = log.filter(r => r.type === "token_usage_record");
+  if (work) nativeCompactions = log.filter(r => r.type === "compacted").length;
   assert.equal(records.length, requests.length);
   for (const [i, {payload}] of records.entries()) {
     assert.ok(payload.model === model, "Unexpected model in usage record");
@@ -162,6 +189,11 @@ try {
     session = current;
   }
   assert.ok(requests.every(r => r.input > 0 && r.input >= r.cached && r.write === 0));
+  if (work) {
+    scores = task.score(turns.slice(10));
+    save();
+    console.log("Task report", join(root, "result.json"));
+  }
 } finally {
   globalThis.fetch = send;
   await proxy.close();

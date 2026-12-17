@@ -47,6 +47,7 @@ export interface ProxyConfigFile {
   geminiUpstream?: string;
   agents?: string[];
   continuity?: boolean;
+  predictive?: boolean;
   batchMinSavings?: number;
   cooldownSteps?: number;
   contextWindow?: number;
@@ -215,6 +216,7 @@ export function readProxyConfig(path: string): ProxyConfigFile {
           geminiUpstream:
             typeof parsed.geminiUpstream === "string" ? parsed.geminiUpstream : undefined,
           agents: Array.isArray(parsed.agents) ? parsed.agents : undefined,
+          predictive: typeof parsed.predictive === "boolean" ? parsed.predictive : undefined,
           continuity: typeof parsed.continuity === "boolean" ? parsed.continuity : undefined,
           batchMinSavings: typeof parsed.batchMinSavings === "number" ? parsed.batchMinSavings : undefined,
           cooldownSteps: typeof parsed.cooldownSteps === "number" ? parsed.cooldownSteps : undefined,

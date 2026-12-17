@@ -56,6 +56,8 @@ const BOOLEAN_FLAGS = new Set([
   "no-mcp",
   "auto-recall",
   "no-adaptive",
+  "no-predictive",
+  "apply",
   "json",
   "help",
 ]);
@@ -143,7 +145,9 @@ All Commands:
   live-compact start [options]                    Start standalone HTTP/SSE reverse proxy in foreground
   live-compact mcp                                Run MCP stdio server (recall, status & backup list)
   live-compact agy-hook                           Run Antigravity PostToolUse ingress hook (stdin/stdout JSON)
-  live-compact stats [--json]                     Show compaction & prompt-cache statistics
+  live-compact stats [--json]                     Show compaction, automatic recall, cache stats and storage
+  live-compact cleanup [--days N] [--apply] [--json] Preview expired data, --apply removes it (default 30 days)
+  live-compact list [--limit N] [--json]           Inspect recent backup references across sessions
   live-compact doctor [--json] [--model ID]       Check runtime, storage, Magpie prices & client paths
   live-compact recall <ref_id>                    Inspect backed-up original text from terminal
   live-compact setup [targets...]                 Preview detected clients and print integration commands
@@ -160,6 +164,7 @@ Proxy options (for \`start\`):
   --context-window <num>              Override model context capacity (fallback: 128000)
   --min-tokens <num>                  Minimum context tokens to start cutting (default: 20000)
   --keep-rounds <num>                 Minimum recent tool rounds (dynamic protection: 5–15)
+  --no-predictive                     Use fixed window pressure thresholds
   --no-adaptive                       Disable automatic Responses pricing and cache feedback
   --auto-recall                       Insert matching historical tool evidence on Responses turns
   --output-price-ratio <number>       Output / uncached input price (default: 4)
@@ -184,7 +189,7 @@ async function cmdRun(rest: string[]): Promise<void> {
   const clientRaw = rest[0]?.trim().toLowerCase();
   if (!clientRaw || clientRaw === "-h" || clientRaw === "--help") {
     process.stdout.write(
-      "Usage: live-compact run <claude|codex|agy> [--no-mcp] [--upstream URL] [--min-tokens N] [-- <client args...>]\n",
+      "Usage: live-compact run <claude|codex|agy> [--no-mcp] [--no-predictive] [--upstream URL] [--min-tokens N] [-- <client args...>]\n",
     );
     return;
   }
@@ -198,6 +203,7 @@ async function cmdRun(rest: string[]): Promise<void> {
   let contextWindow: number | undefined;
   let minTokens: number | undefined;
   let keepRounds: number | undefined;
+  let predictive: boolean | undefined;
   let adaptive: boolean | undefined;
   let autoRecall: boolean | undefined;
   let outputPriceRatio: string | undefined;
@@ -223,6 +229,8 @@ async function cmdRun(rest: string[]): Promise<void> {
       minTokens = Number(rest[++i]);
     } else if (tok === "--keep-rounds" && rest[i + 1]) {
       keepRounds = Number(rest[++i]);
+    } else if (tok === "--no-predictive") {
+      predictive = false;
     } else if (tok === "--no-adaptive") {
       adaptive = false;
     } else if (tok === "--auto-recall") {
@@ -252,7 +260,7 @@ async function cmdRun(rest: string[]): Promise<void> {
       cliEntryPath: cliEntryPath(),
       noMcp,
       upstreamOverride,
-      compactOptions: { contextWindow, minTokens, keepRounds, engine, adaptive, cacheReadRatio, cachePaybackRequests, autoRecall, outputPriceRatio, recallOutputTokens },
+      compactOptions: { predictive, contextWindow, minTokens, keepRounds, engine, adaptive, cacheReadRatio, cachePaybackRequests, autoRecall, outputPriceRatio, recallOutputTokens },
     });
     process.exit(code);
   } catch (error) {
@@ -616,6 +624,7 @@ async function cmdStart(flags: Record<string, string | boolean>): Promise<void> 
     compactOptions: {
       agents: typeof flags.agents === "string" ? flags.agents : fileCfg?.agents,
       continuity: fileCfg?.continuity,
+      predictive: flags["no-predictive"] ? false : fileCfg?.predictive,
       batchMinSavings: fileCfg?.batchMinSavings,
       cooldownSteps: fileCfg?.cooldownSteps,
       contextWindow: flags["context-window"] ?? fileCfg?.contextWindow,
@@ -732,17 +741,48 @@ async function cmdDoctor(flags: Record<string, string | boolean>): Promise<void>
   );
 }
 
+function positiveInteger(flag: string, value: string | boolean | undefined, fallback: number): number {
+  if (value === undefined) return fallback;
+  if (typeof value !== "string" || !/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(Number(value))) {
+    throw Error("Expected --" + flag + " to be a positive integer");
+  }
+  return Number(value);
+}
+
+function cmdArchives(sub: "cleanup" | "list", flags: Record<string, string | boolean>): void {
+  const cfg = resolveConfig();
+  const store = new ShadowStore(cfg.shadowDir, cfg.shadowMaxBytes);
+  if (sub === "list") {
+    const refs = store.listRecentRefs(positiveInteger("limit", flags.limit, 20));
+    if (flags.json) console.log(JSON.stringify(refs, null, 2));
+    else for (const ref of refs) console.log(ref.createdAt, ref.refId, ref.protocol ?? "-", ref.bytes, "bytes");
+    return;
+  }
+  const apply = flags.apply === true;
+  const report = store.cleanup({ days: positiveInteger("days", flags.days, 30), apply });
+  if (flags.json) console.log(JSON.stringify({ apply, ...report }, null, 2));
+  else {
+    console.log(apply ? "Cleanup completed" : "Preview only. Pass --apply to remove expired archives.");
+    console.log("Retention (days)", report.days, "| Expired ledgers", report.expiredLedgers,
+      "| Reclaimable archives", report.reclaimableFiles, "| Bytes", report.reclaimableBytes);
+    if (apply) console.log("Removed ledgers", report.removedLedgers, "| Archives", report.removedFiles, "| Bytes", report.removedBytes);
+  }
+}
+
 function cmdStats(flags: Record<string, string | boolean>): void {
   const cfg = resolveConfig();
   const store = new ShadowStore(cfg.shadowDir, cfg.shadowMaxBytes);
   const stats = store.readStats();
-  const ledgers = store.listLedgers();
+  const storage = store.cleanup();
 
   if (flags.json) {
-    process.stdout.write(`${JSON.stringify({ stats, sessions: ledgers.length }, null, 2)}\n`);
+    process.stdout.write(`${JSON.stringify({ stats, sessions: storage.activeLedgers + storage.expiredLedgers, storage }, null, 2)}\n`);
     return;
   }
 
+  const a = stats.activity;
+  const frequency = (n: number, rate: number | null) =>
+    rate === null ? "N/A" : `${n}/${a.requests} (${(rate * 100).toFixed(1)}%)`;
   const hitRate =
     stats.totalInputTokens > 0
       ? `${((stats.totalCacheReadTokens / stats.totalInputTokens) * 100).toFixed(1)}%`
@@ -750,15 +790,29 @@ function cmdStats(flags: Record<string, string | boolean>): void {
 
   process.stdout.write(
     `Live Compact Stats (${cfg.shadowDir})\n` +
-      `  Requests       : ${stats.totalRequests} (${stats.modifiedRequests} compacted)\n` +
+      `  Requests       : ${stats.totalRequests} (${stats.modifiedRequests} modified)\n` +
+      `  New compaction : ${frequency(a.compactedRequests, a.triggerRate)} tracked requests\n` +
+      `  Auto recall    : ${frequency(a.recallRequests, a.recallRate)} tracked requests | Inserted tokens (est.): ${a.recallTokens.toLocaleString()}\n` +
       `  New cuts       : ${stats.totalNewCuts} | Replayed cuts: ${stats.totalReplayedCuts}\n` +
       `  Saved tokens   : ${stats.totalSavedTokens.toLocaleString()}\n` +
       `  Rewrite tokens : ${stats.totalRewriteTokens.toLocaleString()}\n` +
       `  Compact time   : ${stats.totalCompactMs.toFixed(2)} ms\n` +
       `  Upstream input : ${stats.totalInputTokens.toLocaleString()} | Cache read: ${stats.totalCacheReadTokens.toLocaleString()} (${hitRate})\n` +
-      `  Active ledgers : ${ledgers.length}\n`,
+      "  Active ledgers : " + storage.activeLedgers + " | Expired: " + storage.expiredLedgers + "\n" +
+      "  Archive bytes  : " + storage.bytes + " / " + storage.maxBytes + " | Reclaimable: " + storage.reclaimableBytes + "\n",
   );
 
+  if (storage.bytes >= storage.maxBytes * .8) console.log("Storage above 80%. Preview with live-compact cleanup.");
+  const d = stats.lastDecision;
+  if (d) {
+    console.log("  Last decision  :", d.reason, "| Context:", d.total ?? "-", "/", d.window ?? "-", "| After:", d.after ?? "-");
+    if (d.projected !== undefined) console.log("  Growth/round   :", d.growth, "| Projected:", d.projected,
+      "| Cooldown left:", d.cooldownRemaining, "| Prediction changed plan:", d.predictive);
+    if (d.keep !== undefined) console.log("  Keep rounds    :", d.keep, "| Protected tokens:", d.protectedTokens ?? "-",
+      "| Eligible:", d.eligibleTokens ?? "-", "| Target:", d.target, "| Planned savings:", d.plannedSavings ?? "-");
+    if (d.cleanupPending) console.log("  Uncommitted archives remain. Preview with live-compact cleanup.");
+    if (d.recallTokens) console.log("  Recall tokens  :", d.recallTokens);
+  }
   const agents = Object.entries(stats.byAgent);
   if (agents.length > 0) {
     process.stdout.write("\nBy Agent:\n");
@@ -840,6 +894,8 @@ async function main(): Promise<void> {
     init: ["dry-run","uninstall"],
     uninstall: ["dry-run"],
     status: ["json"],
+    cleanup: ["days", "apply", "json"],
+    list: ["limit", "json"],
     setup: ["port", "dry-run"],
     enable: ["port", "host", "dry-run", "no-service"],
     disable: ["keep-service", "dry-run"],
@@ -889,6 +945,11 @@ async function main(): Promise<void> {
       break;
     case "agy-hook":
       await runAgyHookFromStdin();
+      break;
+    case "list":
+    case "cleanup":
+      if (positional.length) throw Error("Unexpected argument for " + sub);
+      cmdArchives(sub, flags);
       break;
     case "stats":
       cmdStats(flags);

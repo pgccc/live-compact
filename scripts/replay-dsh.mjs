@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { DshCompact, dshItems } from "../dist/adapters/dsh.js";
 import { LiveCompactEngine } from "../dist/core/engine.js";
 import { finishedToolRounds, isToolFailure } from "../dist/core/plan.js";
-import { pressure } from "../dist/core/continuity.js";
+import { schedule } from "../dist/core/continuity.js";
 
 const root = process.argv[2] || join(process.env.DSH_HOME || join(homedir(), ".dsh"), "sessions");
 // Replay the full prefix to warm up cooldown, replacements and usage before counting a holdout.
@@ -57,13 +57,13 @@ function track(stats, n, saved, total, window, previous, count) {
     if (previous) stats.consecutive++;
   }
 }
-function replay(events, index, window, main = false) {
+function replay(events, pluginBatches, index, window, main = false) {
   const dir = join(tmp, String(index), String(window), main ? "main" : "dsh");
-  const dsh = new DshCompact({shadowDir:dir});
-  const engine = main && new LiveCompactEngine({shadowDir:dir}, {});
+  const options = { shadowDir: dir, predictive: process.env.PREDICTIVE !== "0" };
+  const dsh = new DshCompact(options);
+  const engine = main && new LiveCompactEngine(options, {});
   const stats = summary(), old = summary();
   const surface = [];
-  const recorded = new Map();
   let route = events.find(e => e.type === "request/context")?.data;
   let capacity = window || route?.contextWindow, header = 0, baseline = 0, original = 0, oldSaved = 0, saved = 0;
   let elapsed = Infinity, highWater = false, oldCount = 0, oldDelta = 0, previous = false, previousOld = false;
@@ -71,18 +71,22 @@ function replay(events, index, window, main = false) {
   let minGap = Infinity, minTail = Infinity;
   const volumes = [];
   let diagnosticHits = 0;
-  for (const e of events) {
+  for (const [position, e] of events.entries()) {
     const {type, data:d, seq, surfaceOp:op} = e;
     if (type === "request/context") {
       route = d;
       capacity = window || d.contextWindow;
     } else if (type === "request/header") {
       header = d.header?.tools?.length ? size(JSON.stringify(d.header.tools)) + 4 : 0;
-    } else if (type === "compaction/summary") {
-      recorded.set(seq,d);
     } else if (type === "user/message" && op?.op === "replace") {
-      const cut = e.sourceEventSeqs.map(s => recorded.get(s)).find(Boolean);
-      assert.equal(cut?.provider, "dsh-live-compact-pro");
+      // A multi-card summary prices the whole batch. Only the adjacent
+      // metering event describes this particular surface replacement.
+      const meter = events[position - 1];
+      assert.ok(pluginBatches.has(d.source.compactionId));
+      assert.ok(meter.type === "compaction/summary" || meter.type === "compaction/prune");
+      assert.ok(e.sourceEventSeqs.includes(meter.seq));
+      const cut = meter.data;
+      assert.deepEqual(cut.shadowedRange, { start: op.startSeq, end: op.endSeq });
       const delta = cut.shadowedTokenCount - price(d);
       oldSaved += delta;
       oldDelta += delta;
@@ -127,11 +131,12 @@ function replay(events, index, window, main = false) {
       }
       const total = raw - saved;
       const cuts = dsh.prepareBatch("replay", route, messages, surface, total, cardTokens,
-        {contextWindow:capacity, elapsed, highWater});
+        {contextWindow:capacity, elapsed, highWater, prices:null});
       const delta = cuts.reduce((sum,c) => sum + c.saved, 0);
       if (cuts.length) {
-        const policy = pressure(dsh.config,total,capacity,elapsed,highWater);
         const items = dshItems(messages,surface);
+        const { policy } = schedule(dsh.config, total, capacity, elapsed, highWater, items, {recoverOverflow:true, modelWindow:dsh.config.adaptive});
+        assert.ok(policy, "A committed cut must have a scheduling policy");
         const rounds = finishedToolRounds(items);
         const tail = rounds.at(-policy.keep).start;
         if (count) {
@@ -199,15 +204,19 @@ try {
   for (const path of readdirSync(root,{recursive:true}).sort()) {
     if (!path.endsWith("session.v4.jsonl.zstd")) continue;
     const raw = execFileSync("zstd",["-dcq","--",join(root,path)],{encoding:"utf8",maxBuffer:256*1024*1024});
-    const events = raw.trim().split("\n").map(line => JSON.parse(line)).filter(e => e.time <= until);
-    const summaries = events.filter(e => e.type === "compaction/summary");
-    if (!summaries.some(e => e.data.provider === "dsh-live-compact-pro")) continue;
-    if (summaries.some(e => e.data.provider !== "dsh-live-compact-pro")) { skipped++; continue; }
+    const log = raw.trim().split("\n").map(line => JSON.parse(line));
+    const events = log.filter(e => e.time <= until);
+    // UNTIL can fall between the first checkpoint and its closing summary.
+    const summaries = log.filter(e => e.type === "compaction/summary");
+    const pluginBatches = new Set(summaries.filter(e => e.data.provider === "dsh-live-compact-pro")
+      .map(e => e.data.compactionId));
+    if (!summaries.some(e => e.time <= until && e.data.provider === "dsh-live-compact-pro")) continue;
+    if (summaries.some(e => e.time <= until && e.data.provider !== "dsh-live-compact-pro")) { skipped++; continue; }
     for (const e of events) if (e.type === "request/context") capacities.add(e.data.contextWindow);
     if (!events.some(e => e.type === "step/start" && e.time > since)) continue;
     sessions++;
     for (const [i,w] of windows.entries()) {
-      const result = replay(events,sessions,w);
+      const result = replay(events,pluginBatches,sessions,w);
       if (!i) {
         merge(old,result.old);
         if (result.example) example = result.example;
@@ -218,9 +227,9 @@ try {
       rows[i].minGap = Math.min(rows[i].minGap, result.minGap);
       rows[i].minTail = Math.min(rows[i].minTail, result.minTail);
     }
-    if (process.env.MAIN === "1") merge(main,replay(events,sessions,0,true).stats);
+    if (process.env.MAIN === "1") merge(main,replay(events,pluginBatches,sessions,0,true).stats);
   }
   assert.ok(sessions > 0);
-  console.log(JSON.stringify({sessions,skipped,capacities:[...capacities],old,rows,example,
+  console.log(JSON.stringify({predictive:process.env.PREDICTIVE !== "0",sessions,skipped,capacities:[...capacities],old,rows,example,
     chatProjection:main.steps ? main : undefined},null,2));
 } finally { rmSync(tmp,{recursive:true,force:true}); }
