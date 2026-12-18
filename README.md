@@ -9,9 +9,14 @@
 - **Antigravity (AGY App / CLI / IDE)**（网关模式走 OpenAI Chat / Gemini API 实现完整滞后回切；1P Google 登录模式走官方 `PostToolUse` Hook 实现入口大输出压缩）
 - **DeepSeek Harness (DSH)**（[原生插件安装与市场测试](packages/dsh-live-compact-pro/README.md)，在 DSH 内直接处理工具历史，在「设置 → Live Compact」查看累计统计，输入 `/live-compact` 查看会话详情，`/live-compact-answer` 本地核验最近一次精确提问）
 
-## 版本特性 · Node.js 1.1.3 与 DSH 0.2.9
+## 版本更新 · Node.js 1.1.4 与 DSH 0.3.0
 
-- **Node.js 命令行**。用 `npx --yes live-compact@1.1.3 status --period 7d` 查看最近七天的压缩次数和节省量。支持按模型查看统计，加入 `--json` 可读取完整数值。
+- **代理转发**。代理对 `/v1/messages/count_tokens` 和 `/v1/responses/compact` 原样转发请求体。自动模式下，以 `fc` 或 `fd` 开头的公网域名不再被识别为本地 IPv6 地址。
+- **配置与召回**。需要正整数的配置小于 1 时回退到有效值。原文召回使用整数行号，每次最多返回 400 行。异常的输出 token 数按 0 计入成本预测。
+
+## 使用示例
+
+- **Node.js 命令行**。用 `npx --yes live-compact@1.1.4 status --period 7d` 查看最近七天的压缩次数和节省量。支持按模型查看统计，加入 `--json` 可读取完整数值。
 - **DSH 证据召回**。精确核验的原文仍然可见、此前回答正确时，连续或隔轮追问可复用证据。若来源卡余额不足，唯一核验的日志编号、源码原行和简单配置值可借用其他可见卡的余额。每题最多 512 tokens，会话可见通知合计最多 4,096 tokens。不会自动重试推理。
 - **DSH 统计**。在「设置 → Live Compact」查看今天、最近 7 天和 30 天的趋势及各模型明细。见[插件安装说明](packages/dsh-live-compact-pro/README.md)。
 

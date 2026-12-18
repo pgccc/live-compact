@@ -1,6 +1,6 @@
 {
   "name": "live-compact",
-  "version": "1.1.3",
+  "version": "1.1.4",
   "description": "Prefix-cache-preserving Live Compact for Codex, Codex Desktop, Claude Code, Claude Desktop, Antigravity (AGY), and Magpie.",
   "license": "MIT",
   "type": "module",

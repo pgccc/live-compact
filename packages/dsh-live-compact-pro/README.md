@@ -4,11 +4,15 @@
 
 从插件 0.2.5 起，桌面版每批只显示一条「上下文已压缩」提示。点击提示可查看该批的全部摘录卡。已有会话中旧版本生成的提示保持原样。DSH 版本要求为 `>=0.3.0-rc.1`。
 
+## 0.3.0 修复
+
+原文回查使用整数行号，每次最多返回 400 行。成本预测将非有限的输出 token 数按 0 处理。正整数配置小于 1 时使用后备值。
+
 ## 0.2.9 版本特性
 
 - **跨轮去重**。已答对的精确问题可以复用仍可见的原文。若后来答错或回答 `UNKNOWN`，用户再次提问时可以重新补回证据。
 - **共享召回额度**。来源卡额度不足时，已唯一核验的日志编号、源码原行和简单配置值可以使用同会话其他已核验可见卡的余额。每题 512 tokens、会话可见通知 4,096 tokens 的上限不变。插件不额外调用模型。
-- **按模型统计**。在设置页查看各模型的压缩批次和估算节省量，也可使用配套的 Node.js 命令行 `live-compact@1.1.3`。
+- **按模型统计**。在设置页查看各模型的压缩批次和估算节省量，也可使用配套的 Node.js 命令行 `live-compact@1.1.4`。
 
 [长会话实验记录](https://github.com/pgccc/live-compact/blob/main/docs/DSH_STABILITY.md)分别列出真实问答、历史回放和模拟拒答后的证据送达率。
 
@@ -56,7 +60,7 @@ DSH 已按同一路由上次成功请求的用量计入历史输入、缓存和�
 
 ## 从 npm 安装
 
-桌面版打开「插件 → 添加插件」，输入 `dsh-live-compact-pro` 安装 npm 最新发布版并启用。按提示重启后，在会话里输入 `/live-compact` 查看统计。若发布版低于 0.2.9，可按下一节从源码构建以使用按模型统计。
+桌面版打开「插件 → 添加插件」，输入 `dsh-live-compact-pro` 安装 npm 最新发布版并启用。按提示重启后，在会话里输入 `/live-compact` 查看统计。
 
 网页版和无界面模式分别使用以下命令，选择正在使用的 profile 即可。
 
@@ -76,7 +80,7 @@ npm run pack:dsh
 
 - **桌面版**　在「插件 → 添加插件」粘贴 `packages/dsh-live-compact-pro` 的绝对目录，确认安装并启用。请保留该目录和编译产物。桌面版通过应用管理自己的 profile。
 - **本机商店**　在仓库根目录运行 `npm run market:dsh`。在「插件 → 实验性插件」开启自定义插件市场，然后在「发现 → 添加索引源」粘贴 `http://127.0.0.1:3437/index.json`，搜索 Live Compact Pro，点击安装并确认。端口被占用时用 `PORT=3438 npm run market:dsh`。安装后可移除本地索引并按 Ctrl+C 关闭服务。重新从本地索引下载安装需重新启动服务。
-- **命令行**　在仓库根目录执行 `dsh plugin --profile headless add "$PWD/.build/dsh/dsh-live-compact-pro-0.2.9.tgz"`。网页版把 headless 换成 web。
+- **命令行**　在仓库根目录执行 `dsh plugin --profile headless add "$PWD/.build/dsh/dsh-live-compact-pro-0.3.0.tgz"`。网页版把 headless 换成 web。
 
 三种方式任选一种。按 DSH 提示重启或重新加载。建议先开新会话试用，避免与其他自动压缩插件同时使用。插件保留 DSH 自带的压力保护和 `/compact`。
 
@@ -168,8 +172,8 @@ Adaptive scheduling can query the local Magpie model catalog for the active Magp
 
 Growth prediction is enabled by default. Use `predictive: false` for static scheduling. New cards can retain relevant tool lines for the pending question. Automatic evidence notices are on by default and persist in the conversation. Set `autoRecall: false` to disable them. Function questions can retrieve definitions and local dependencies from the same tool result. For structured answers, a short reminder about fields, nesting and types may follow the excerpt. When a plain function name is requested, it can label the outer declaration separately from the implementation. This hint uses the remaining budget and does not rewrite model output. The plugin counts pending messages once and applies a bounded allowance for input underestimation to new growth only. Only visible checkpoints with verified same-session tool ranges are eligible. The plugin limits notices to 512 tokens per question and 4,096 across visible notices. Each verified card contributes up to 1,024 tokens. Function implementations and uniquely verified log IDs, source lines and scalar settings can use spare credit from other visible, verified cards in the same session. An exact lookup needs a question ID to borrow. The full notice counts against the shared balance and the source card’s limit of one quarter of its savings. Optional hints and unverified excerpts cannot borrow. Changing only the optional guidance does not invalidate an earlier correct answer. For a verbatim request with one best matching declaration or assignment, the notice labels the target line. On the first lookup, a short excerpt may include the target and one neighboring declaration from the same tool output, up to 144 characters in total. When a visible notice already references that card, a separate excerpt can include up to two lines on each side, capped at 240 characters in total. For a single quoted Chinese event with one matching log record, the notice can point out the identifier field on that line. If the excerpt would exceed the budget or window limit, the plugin tries the target line alone. The stats command reports scheduling decisions and backup usage.
 
-Plugin 0.2.9 requires DSH `>=0.3.0-rc.1`. Desktop shows one notification per new batch. The V4 title meters the last range. Expand it for batch totals and every excerpt and recall ID. For unique, verified literal answers, use `/live-compact` to inspect recent checks and `/live-compact-check` to recheck the latest mismatch locally. Use `/live-compact-answer` with a precise question or leave the argument blank to check the latest eligible question directly. No model call is required. DSH stores the result in the session command log. The plugin never retries or rewrites a settled reply. On Desktop and Web, `/live-compact` opens a statistics dialog even before the first message. Press Esc to close it. In an existing conversation, the command row also expands to show the full result.
+Version 0.3.0 fixes recall pagination, positive integer settings and cost forecasts for non-finite output counts. The plugin requires DSH `>=0.3.0-rc.1`. Desktop shows one notification per new batch. The V4 title meters the last range. Expand it for batch totals and every excerpt and recall ID. For unique, verified literal answers, use `/live-compact` to inspect recent checks and `/live-compact-check` to recheck the latest mismatch locally. Use `/live-compact-answer` with a precise question or leave the argument blank to check the latest eligible question directly. No model call is required. DSH stores the result in the session command log. The plugin never retries or rewrites a settled reply. On Desktop and Web, `/live-compact` opens a statistics dialog even before the first message. Press Esc to close it. In an existing conversation, the command row also expands to show the full result.
 
-Adaptive scheduling considers only large low-value results at 40% of the actual window and ordinary batches at 60%. Disabling it caps the routine budget at 160,000 tokens. Keep ten recent rounds and wait ten replies between ordinary batches. High and emergency pressure use 75% and 85% of actual capacity. In Desktop, open **Plugins → Add plugin**, enter `dsh-live-compact-pro` and enable it. For the web profile, run `dsh plugin --profile web add dsh-live-compact-pro`. Open **Settings → Live Compact** for the statistics page or run `live-compact status` from the main CLI. The compression rate uses saved tokens divided by original tokens for batches measured since plugin 0.2.6. Older totals are retained. Version 0.2.7 adds hourly charts for today and daily charts for the last 7 or 30 local days, including today. Run `live-compact status --period 7d` for daily counts and savings. Tracking starts after upgrading. Version 0.2.9 breaks savings and batch counts down by the model selected at compaction time. Labels omit routing prefixes, identical labels are grouped and older records remain unattributed. If the npm release predates 0.2.9, build locally.
+Adaptive scheduling considers only large low-value results at 40% of the actual window and ordinary batches at 60%. Disabling it caps the routine budget at 160,000 tokens. Keep ten recent rounds and wait ten replies between ordinary batches. High and emergency pressure use 75% and 85% of actual capacity. In Desktop, open **Plugins → Add plugin**, enter `dsh-live-compact-pro` and enable it. For the web profile, run `dsh plugin --profile web add dsh-live-compact-pro`. Open **Settings → Live Compact** for the statistics page or run `live-compact status` from the main CLI. The compression rate uses saved tokens divided by original tokens for batches measured since plugin 0.2.6. Older totals are retained. Version 0.2.7 adds hourly charts for today and daily charts for the last 7 or 30 local days, including today. Run `live-compact status --period 7d` for daily counts and savings. Tracking starts after upgrading. Version 0.2.9 breaks savings and batch counts down by the model selected at compaction time. Labels omit routing prefixes, identical labels are grouped and older records remain unattributed.
 
 Run `npm ci` and `npm run pack:dsh` at the repository root. In Desktop, use **Plugins → Add plugin** with the absolute path to `packages/dsh-live-compact-pro`. For local Discover, run `npm run market:dsh` and add the printed index URL. Use `/live-compact` for statistics. Older tool results are replaced by persistent excerpts. Text backups under `$DSH_HOME/dsh-live-compact-pro` may contain sensitive logs. Uninstalling stops new replacements and removes the recall tool. Existing cards and backups remain.

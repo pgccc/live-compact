@@ -13,9 +13,14 @@ Inspired by [Tranquillitatis-Lab/dsh-live-compact](https://github.com/Tranquilli
 | Antigravity (AGY app, CLI, and IDE) | Chat Completions or Gemini gateways for history compaction. With Google sign-in, the `PostToolUse` hook shortens large results as they arrive. |
 | DeepSeek Harness (DSH) | [Native plugin and local Discover installation](packages/dsh-live-compact-pro/README.md). Use `/live-compact` for statistics and `/live-compact-answer` for a local lookup from a verified backup. |
 
-## Release highlights · Node.js 1.1.3 and DSH 0.2.9
+## Release highlights · Node.js 1.1.4 and DSH 0.3.0
 
-- **Node.js CLI**. Run `npx --yes live-compact@1.1.3 status --period 7d` to see weekly compression counts and estimated savings by model. Add `--json` for unrounded values.
+- **Proxy forwarding**. The proxy leaves request bodies unchanged for `/v1/messages/count_tokens` and `/v1/responses/compact`. Auto mode no longer treats public hostnames starting with `fc` or `fd` as local IPv6 addresses.
+- **Configuration and recall**. Positive integer settings below one fall back to a valid value. Recall uses whole line numbers and returns at most 400 lines. Cost forecasts treat non-finite output token counts as zero.
+
+## Usage examples
+
+- **Node.js CLI**. Run `npx --yes live-compact@1.1.4 status --period 7d` to see weekly compression counts and estimated savings by model. Add `--json` for unrounded values.
 - **DSH recall**. The plugin reuses visible evidence across turns when a previous answer matches the verified original. Unique log IDs, source lines and simple settings can draw on unused credit from other visible cards. Limits remain 512 tokens per question and 4,096 across visible notices. The plugin never retries inference automatically.
 - **DSH statistics**. Open **Settings → Live Compact** for daily, weekly and 30-day trends and per-model totals. See the [plugin guide](packages/dsh-live-compact-pro/README.md).
 
