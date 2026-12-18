@@ -1,7 +1,7 @@
 {
   "name": "dsh-live-compact-pro",
   "version": "0.3.0",
-  "description": "Live Compact Pro · 本地压缩旧工具输出，保留近期步骤，按需回查原文。Native tool history compaction for DeepSeek Harness.",
+  "description": "Live Compact Pro · 在 DSH 本地压缩旧工具输出，按需回查原文，按模型查看节省量。Compact tool history locally, recall original lines and track token savings by model.",
   "license": "MIT",
   "author": "pgccc",
   "type": "module",

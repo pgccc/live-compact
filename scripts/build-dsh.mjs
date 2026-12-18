@@ -21,14 +21,12 @@ await copyFile(new URL("../LICENSE", import.meta.url), dir + "dist/LICENSE");
 const out = fileURLToPath(new URL("../.build/dsh/", import.meta.url));
 await mkdir(out, { recursive: true });
 const icon = await readFile(dir + pkg.icon);
+const description = async lang => JSON.parse(await readFile(dir + "locale/" + lang + ".json", "utf8")).meta.description;
 const index = {
   format: 1, title: "Live Compact",
   plugins: [{
     name: pkg.name, title: { en: "Live Compact Pro", zh: "Live Compact Pro · 边做边压" },
-    description: {
-      en: "Compact older tool results locally and recall the original lines on demand.",
-      zh: "在本机压缩旧工具输出，保留最近步骤，按需回查原文。",
-    },
+    description: { en: await description("en"), zh: await description("zh") },
     author: pkg.author, homepage: pkg.homepage, icon: "data:image/svg+xml;base64," + icon.toString("base64"),
     versions: [{
       version: pkg.version, engines: { dsh: pkg.engines.dsh },

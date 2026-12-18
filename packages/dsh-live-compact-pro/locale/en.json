@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Live Compact Pro",
-    "description": "Compact older tool results locally, preserve recent steps and recall original lines on demand. Open Settings → Live Compact for totals or use /live-compact for session details.",
+    "description": "Automatically compacts older tool output in long sessions, keeps recent steps intact and lets you recall the original text. Track compaction counts and estimated token savings by model over time.",
     "detail": "README.md"
   }
 }

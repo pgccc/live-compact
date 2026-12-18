@@ -1,36 +1,53 @@
-# Live Compact Pro for DeepSeek Harness
+# Live Compact Pro · 边做边压
 
-把较早的工具调用和输出压缩为摘录卡，按需回查原文。复用 [live-compact](https://github.com/pgccc/live-compact) 的选段、摘录、成本判断和备份逻辑。插件直接写入 DSH 的会话历史，无需代理、额外密钥或摘要模型。
+长会话里，重复的文件读取、搜索结果和构建日志会挤占上下文。Live Compact Pro 在本机把较早的工具输出整理成摘录卡，保留最近的操作。需要核对报错、配置值或某行代码时，模型可以从当前会话的备份中找回原文。
 
-从插件 0.2.5 起，桌面版每批只显示一条「上下文已压缩」提示。点击提示可查看该批的全部摘录卡。已有会话中旧版本生成的提示保持原样。DSH 版本要求为 `>=0.3.0-rc.1`。
+插件直接在 DeepSeek Harness 中运行，**无需代理、额外密钥或摘要模型**。支持桌面版、网页版和无界面模式，需要 DSH `>=0.3.0-rc.1`。
 
-## 0.3.0 修复
+## 看看哪些模型节省了多少上下文
 
-原文回查使用整数行号，每次最多返回 400 行。成本预测将非有限的输出 token 数按 0 处理。正整数配置小于 1 时使用后备值。
+在 **设置 → Live Compact** 选择今天、最近 7 天或最近 30 天。切换「节省 tokens」和「压缩次数」查看趋势，下面的表格会同步列出每个模型的统计。鼠标悬停在柱子上可查看具体数值。
 
-## 0.2.9 版本特性
+![Live Compact Pro 统计页，展示近七天趋势和各模型的压缩次数、估算节省量（模拟数据）](https://raw.githubusercontent.com/pgccc/live-compact/main/docs/images/dsh-statistics.png)
 
-- **跨轮去重**。已答对的精确问题可以复用仍可见的原文。若后来答错或回答 `UNKNOWN`，用户再次提问时可以重新补回证据。
-- **共享召回额度**。来源卡额度不足时，已唯一核验的日志编号、源码原行和简单配置值可以使用同会话其他已核验可见卡的余额。每题 512 tokens、会话可见通知 4,096 tokens 的上限不变。插件不额外调用模型。
-- **按模型统计**。在设置页查看各模型的压缩批次和估算节省量，也可使用配套的 Node.js 命令行 `live-compact@1.1.4`。
+*本文截图使用模拟数据，仅演示统计功能。节省量已扣除摘录卡占用，实际费用还取决于缓存命中、回查开销和模型定价。*
 
-[长会话实验记录](https://github.com/pgccc/live-compact/blob/main/docs/DSH_STABILITY.md)分别列出真实问答、历史回放和模拟拒答后的证据送达率。
+## 安装与使用
 
-## 查看压缩统计
+桌面版打开 **插件 → 添加插件**，输入 `dsh-live-compact-pro`，启用后按提示重新加载。网页版和无界面模式请选择对应命令。
 
-插件 0.2.6 起，桌面版和网页版打开「设置 → Live Compact」即可查看 DSH 本机累计节省量、压缩次数、摘录卡数、压缩率、触发率和缓存读取占比。点击「刷新」重新读取统计，无需发送消息。会话中输入 `/live-compact` 可查看最近步骤和调度原因。
+```sh
+dsh plugin --profile web add dsh-live-compact-pro
+dsh plugin --profile headless add dsh-live-compact-pro
+```
 
-**0.2.7 新增压缩趋势**。点击「今天」「最近 7 天」「最近 30 天」切换范围。今天按小时展示，其他范围按天展示并包含今天。可切换「节省 tokens」与「压缩次数」，悬停、点击或用键盘聚焦柱子查看具体数值。会话命令 `/live-compact` 也列出这三档汇总。
+| 想做什么 | 在 DSH 里怎么用 |
+| --- | --- |
+| 看本次压缩了什么 | 展开「上下文已压缩」，查看摘录卡和原文引用编号 |
+| 查压缩次数、缓存读取占比和最近的调度原因 | 输入 `/live-compact` |
+| 核对之前日志里的追踪号等精确值 | 输入 `/live-compact-answer`，可在命令后附上具体问题 |
+| 重新核验最近一次有差异的回答 | 输入 `/live-compact-check` |
 
-0.2.8 起，统计页和 `/live-compact` 将达到 10,000 的计数简写为 K、M、B 或 T，最多保留两位小数。悬停简写数字可查看完整值，命令行 `live-compact status --json` 保留原始数值。
+长期使用时，原文备份可能包含敏感日志。请保护好本机的 `$DSH_HOME/dsh-live-compact-pro` 目录。摘录有损，重要细节请回查原文。
 
-**0.2.9 新增按模型统计**。在「设置 → Live Compact → 按模型统计」查看累计、今天、最近 7 天或最近 30 天各模型的压缩次数和估算节省量。横条表示该模型占所选范围总节省量的比例。会话中切换模型后，只把新提交的压缩计给该步选中的模型。省略模型 ID 最后一个 `/` 之前的路由前缀，同名模型合并。旧记录和缺少可用模型名的批次列为「未归属」。`/live-compact` 显示累计模型明细。
+## 在终端查看同一份统计
 
-按宿主本机时间统计。新版首次处理请求后开始记录，此前的累计数据无法按日期拆分。图中从开始记录的时段画起，没有新增压缩的时段计零。仅保留最近 30 个自然日的每日汇总和今天的每小时汇总。分时数据包含时间、模型名、压缩次数和估算节省量，不含对话和工具原文。
+有 Node.js 22.18+ 时，可直接查看过去七天的每日明细、压缩率、触发率和模型统计，无需启动代理。
 
-安装主项目的命令行后，执行 `live-compact status` 或 `live-compact status --json`。也可以在仓库根目录执行 `npm run build` 后运行 `node dist/cli.js status`。命令行与 DSH 使用同一份 `$DSH_HOME/dsh-live-compact-pro/stats.json`，默认在 `~/.dsh` 下。无需运行代理服务。使用 `live-compact status --period today` 查看每小时明细，换成 `7d` 或 `30d` 查看每天的明细。
+```sh
+npx --yes live-compact@latest status --period 7d
+```
 
-一个步骤生成多张卡计一次压缩。触发率是有新增压缩的步骤数除以总步骤数。压缩率是已计量批次的节省量之和除以这些批次的原文 token 总数，已扣除摘录卡占用。旧版本没有记录原文总量，历史次数和节省量会保留，压缩率从升级后的首批压缩开始计算。
+![命令行统计，展示压缩率、每天的压缩次数与各模型节省量（模拟数据）](https://raw.githubusercontent.com/pgccc/live-compact/main/docs/images/cli-status.png)
+
+将 `7d` 换成 `today` 或 `30d` 可切换范围，加 `--json` 可读取完整数值。命令行和插件都读取本机的 `stats.json`。
+
+### 如何理解统计
+
+- **压缩次数**按批次计。同一步产生多张卡只计一次，重放旧卡不重复计算。
+- **压缩率**是已计量批次的总节省量除以被替换原文的总 token 数。**触发率**是新增压缩的步骤数除以全部已跟踪步骤数。
+- **按模型统计**以每次压缩时选中的模型为准。相同模型名合并，旧记录和缺少模型名的批次归入「未归属」。
+- **时间范围**按本机自然日计算，包含今天。保留最近 30 天的每日汇总和今天的每小时汇总。汇总不含对话和工具原文，旧版累计记录无法按日期拆分。
 
 ## 默认优先保留近期工作
 
@@ -57,17 +74,6 @@ DSH 已按同一路由上次成功请求的用量计入历史输入、缓存和�
 每次提交后通常等待 10 个模型回复，恢复会话时从可见检查点恢复进度。75% 起最低净收益取配置和窗口 5% 的较小值，至少 1,000 tokens。先估算净节省并验证整批备份。失败诊断、修改、子智能体结果和近期仍使用的源码按工具名、命令与文本特征识别，可能误判。优先压缩旧任务中的重复读取、过期搜索和成功日志。窗口不足时须保留宿主原生保护。保留更多原文可能增加输入费用。
 
 默认开启 `predictive`，在同一任务最近 3 个完整工具轮上用中位数预测未来至多 3 轮。预计达到窗口 85% 时可提高释放目标，预计达到 95% 时可在至少 2 步后提前压缩。上批已高压或提前触发时，只有当前未满窗、预计将满窗且已过半个冷却期（至少 3 步）才能提前压缩。样本不足、新问题到来或关闭预测时沿用静态策略。若计量已达到窗口上限，且上次压缩后至少收到一次模型回复，可跳过冷却和缓存回本判断。仍需满足净收益、近期保护、备份校验等条件，不能保证每次都能降到窗口内。
-
-## 从 npm 安装
-
-桌面版打开「插件 → 添加插件」，输入 `dsh-live-compact-pro` 安装 npm 最新发布版并启用。按提示重启后，在会话里输入 `/live-compact` 查看统计。
-
-网页版和无界面模式分别使用以下命令，选择正在使用的 profile 即可。
-
-```sh
-dsh plugin --profile web add dsh-live-compact-pro
-dsh plugin --profile headless add dsh-live-compact-pro
-```
 
 ## 从源码构建和本机安装
 
@@ -164,7 +170,21 @@ npm run pack:dsh
 
 `npm run pack:dsh` 在 `.build/dsh/` 生成预编译的 npm 压缩包和 format 1 的 index.json。公开分发时先发布经过验证的压缩包，再将索引放到 HTTPS 静态地址，核对版本与发布时间。也可以按 [dshmarket 收录流程](https://dshmarket.com/zh/guides/publish-a-plugin/) 向社区目录提交包含 npm 包名、仓库子目录和双语简介的条目。构建、测试和启动本地索引均不会执行公开发布。
 
+## 0.3.0 修复
+
+原文回查使用整数行号，每次最多返回 400 行。成本预测将非有限的输出 token 数按 0 处理。正整数配置小于 1 时使用后备值。
+
+## 0.2.9 版本特性
+
+- **跨轮去重**。已答对的精确问题可以复用仍可见的原文。若后来答错或回答 `UNKNOWN`，用户再次提问时可以重新补回证据。
+- **共享召回额度**。来源卡额度不足时，已唯一核验的日志编号、源码原行和简单配置值可以使用同会话其他已核验可见卡的余额。每题 512 tokens、会话可见通知 4,096 tokens 的上限不变。插件不额外调用模型。
+- **按模型统计**。在设置页查看各模型的压缩批次和估算节省量，也可使用配套的 Node.js 命令行 `live-compact@1.1.4`。
+
+[长会话实验记录](https://github.com/pgccc/live-compact/blob/main/docs/DSH_STABILITY.md)分别列出真实问答、历史回放和模拟拒答后的证据送达率。
+
 ## English quick start
+
+Automatically compacts older tool output in long sessions, keeps recent steps intact and lets you recall the original text. Track compaction counts and estimated token savings by model over time. Open **Settings → Live Compact** for the dashboard. Both screenshots use simulated data.
 
 For verified literal answers, the plugin can reuse an identical visible notice across direct text exchanges, including after a restart. The original answer must match the verified value. A later incorrect or empty answer to the same key, a tool step, or an incomplete exchange stops reuse. Only a new user question can trigger another notice within the existing budget. The plugin never requests another model completion to validate or correct a reply.
 

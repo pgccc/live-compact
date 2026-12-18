@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Live Compact Pro · 边做边压",
-    "description": "在本机压缩旧工具输出，保留最近步骤，按需回查原文。在设置中查看累计压缩统计，输入 /live-compact 查看会话详情。",
+    "description": "长会话中自动压缩旧工具输出，保留近期步骤，随时回查原文。按模型查看压缩次数和节省的 token 趋势。",
     "detail": "README.md"
   }
 }
