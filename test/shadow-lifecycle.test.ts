@@ -195,3 +195,49 @@ test("a stale writer cannot replace a newer session ledger and missing sidecars 
   assert.equal(store.hasBackup("a", backup.fileName, backup.sha256, backup.bytes), false);
   assert.equal(store.recall({ refId: backup.refId }).status, "unreadable");
 });
+
+test("status keeps DSH history separate and weights compression by measured original tokens", t => {
+  const local = setup(t);
+  const dsh = new ShadowStore(join(local.rootDir, "dsh-live-compact-pro"), MB);
+  const cli = (...args: string[]) => execFileSync(process.execPath, [
+    fileURLToPath(new URL("../src/cli.js", import.meta.url)), ...args,
+  ], { env: { ...process.env, DSH_HOME: local.rootDir, LIVE_COMPACT_DIR: local.rootDir }, encoding: "utf8" });
+  const status = () => JSON.parse(cli("status", "--json"));
+  assert.deepEqual(status().compression, []);
+  assert.equal(existsSync(dsh.rootDir), false);
+  mkdirSync(dsh.rootDir);
+  const file = join(dsh.rootDir, "stats.json");
+  writeFileSync(file, JSON.stringify({
+    totalRequests: 8, modifiedRequests: 3, totalNewCuts: 6, totalSavedTokens: 9000,
+    compression: { batches: 3, originalTokens: 1, savedTokens: 9000 }, raw: "secret",
+  }));
+  const legacy = status().compression[0].stats;
+  assert.equal(legacy.compressionRate, null);
+  assert.equal(legacy.batches, 3);
+  assert.equal(legacy.triggerRate, 3 / 8);
+  const event = { modified: true, newCuts: 2, replayedCuts: 0, decision: {}, originalTokens: 1000, savedTokens: 900 };
+  dsh.recordRequestStats(event);
+  dsh.recordRequestStats({ ...event, newCuts: 1, originalTokens: 3000, savedTokens: 1500 });
+  dsh.recordUsage({ protocol: "chat", sessionKey: "secret", inputTokens: 100000, cacheReadTokens: 90000 });
+  local.recordRequestStats(event);
+  local.recordRequestStats({ ...event, newCuts: 0, replayedCuts: 2, savedTokens: 0 });
+  const report = status();
+  assert.equal(typeof report.healthy, "boolean");
+  assert.deepEqual(report.compression.map((s: {source:string}) => s.source), ["dsh", "default"]);
+  assert.doesNotMatch(JSON.stringify(report), /secret/);
+  const [native, proxy] = report.compression.map((s: {stats:unknown}) => s.stats);
+  assert.equal(native.batches, 5);
+  assert.equal(native.cards, 9);
+  assert.equal(native.savedTokens, 11400);
+  assert.equal(native.compressionRate, .6);
+  assert.equal(native.triggerRate, .5);
+  assert.equal(native.cacheReadRate, .9);
+  assert.deepEqual(native.measured, { batches: 2, originalTokens: 4000, cardTokens: 1600, savedTokens: 2400 });
+  assert.equal(proxy.batches, 1);
+  assert.equal(proxy.compressionRate, .9);
+  assert.equal(proxy.triggerRate, .5);
+  assert.match(cli("status"), /DSH .*\n.*5 batches.*9 cards\n.*11\.4K.*\n.*60.0%.*4,000 → 1,600/);
+  assert.equal(JSON.parse(cli("service", "status", "--json")).compression, undefined);
+  writeFileSync(file, "{");
+  assert.equal(status().compression[0].stats, null);
+});

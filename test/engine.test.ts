@@ -344,9 +344,14 @@ describe("LiveCompactEngine — Chat Completions & Gemini", () => {
       }
       const gemRes = engine.processRequest(
         { contents },
-        { protocol: "gemini", sessionHint: "sess-gem-1", agent: "agy" },
+        { protocol: "gemini", sessionHint: "sess-gem-1", agent: "agy",
+          upstreamUrl: "https://gateway.test/v1beta/models/gemini-test:streamGenerateContent?key=private" },
       );
       assert.equal(gemRes.modified, true);
+      const models = engine.store.readStats().byModel;
+      assert.equal(models["deepseek-chat"]?.batches, 1);
+      assert.equal(models["gemini-test"]?.batches, 1);
+      assert.doesNotMatch(JSON.stringify(models), /private/);
       const outContents = gemRes.body.contents as Array<{ role: string }>;
       for (let i = 1; i < outContents.length; i += 1) {
         assert.notEqual(outContents[i]!.role, outContents[i - 1]!.role);

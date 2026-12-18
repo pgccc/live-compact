@@ -45,7 +45,7 @@ function evidenceBlock(index: number, line: number, lines: string[]) {
 
 // DSH can price the actual notice before insertion. The Responses adapter
 // uses its serialized representation and has no durable host notice meter.
-type NoticeBudget = { implementation: number; prior: readonly string[] };
+type NoticeBudget = { implementation: number; verified?: number; prior: readonly string[] };
 type NoticeHost = {
   measure: (text: string) => number; repeated: boolean; exact?: ExactEvidence; budget?: NoticeBudget;
 };
@@ -243,7 +243,7 @@ export function exactLookup(task: string) {
     if (q.labels.size !== 1 || idFields.filter(field => field.test(task)).length !== 1 ||
         !/只(?:输出|返回|给出)(?:原始)?(?:追踪号|跟踪号|请求号|事件号|关联号|流水号|编号|ID)(?=[，。！？,!?\s]|$)|\b(?:return|output|give) only (?:the )?(?:original )?(?:(?:trace|request|event|correlation|transaction)[ _-]?)?id\b/i.test(task)) return;
   } else if (!q.setting && (q.keys.length !== 1 || !q.verbatim || !/定义|声明|赋值|\b(?:defining|declaring|assigning|declaration|assignment|definition)\b/i.test(task) ||
-      !/只(?:输出|返回|给出)(?:该行|原行|这一行|完整一行)|完整一行[，,]不要解释|\b(?:output|return|quote) (?:only )?(?:the )?(?:exact )?line\b/i.test(task))) return;
+      !/只(?:输出|返回|给出)(?:该行|原行|这一行|完整一行)|完整一行[，,](?:保留(?:注释|标点|转义)(?:[和、](?:注释|标点|转义))*[，,])?不要解释|\b(?:output|return|quote) (?:only )?(?:the )?(?:exact )?line\b/i.test(task))) return;
 
   return (tools: readonly Tool[], refId: string): ExactEvidence | "ambiguous" | undefined => {
     let found: ExactEvidence | undefined;
@@ -437,11 +437,11 @@ class Evidence {
   }
 
   render(q: Question, contextual: boolean, totalBudget: number,
-         host?: NoticeHost): {text:string; tokens:number; relevance?:number; exact?: ExactEvidence} | undefined {
+         host?: NoticeHost): {text:string; tokens:number; relevance?:number; exact?: ExactEvidence; alternate?: string} | undefined {
     const implementation = this.functionEvidence(q, totalBudget, host);
     if (implementation === null) return;
     if (implementation) return implementation;
-    if (totalBudget <= 0) return;
+    if (totalBudget <= 0 && !host?.budget?.verified) return;
     const candidates: Source[][] = [];
     const proximity = (hit: Source) => {
       const i = q.recent.findIndex(path => matches(hit.paths, [path]) || matches([path], hit.paths));
@@ -560,12 +560,26 @@ class Evidence {
     if (kind === "setting" && settingValue(hit.text, key, hit.file) !== exact.value) return;
     const fields = id ? { event: key, ...id } : kind === "setting" ? { setting: key, value: exact.value } : { symbol: key };
     const evidence = JSON.stringify({ file: hit.file, line: exact.fileLine, ...fields, verified: true });
-    const text = verifiedOrigin(this.verifiedRef) + "\n" + evidence +
-      evidenceBlock(hit.index, hit.line, [row]);
-    const tokens = optionalCost(text, budget, host);
-    if (!tokens) return;
-    this.remaining.set(hit.cut, (this.remaining.get(hit.cut) ?? recallAllowance(hit.cut.saved)) - tokens);
-    return { text, tokens, exact };
+    // Bind the verified record to the pending question. Keep the original
+    // compact rendering if the extra guidance would displace the evidence.
+    const target = kind === "line"
+      ? (exact.fileLine ? "原行正文（去掉工具添加的行号和冒号空格）" : "代码块中的完整原行")
+      : (kind === "log" ? "日志编号（value 字段）" : "配置值（value 字段）");
+    const guidance = "\n本轮问题已唯一匹配到下方原文。所问内容是" + target +
+      "。原文已从压缩前的记录恢复，请按用户要求的格式作答。";
+    const origin = verifiedOrigin(this.verifiedRef);
+    const body = "\n" + evidence + evidenceBlock(hit.index, hit.line, [row]);
+    // Only the checked record itself can borrow. If the optional guidance
+    // no longer fits, both forms still identify the same visible evidence.
+    const full = origin + guidance + body, plain = origin + body;
+    for (const text of [full, plain]) {
+      const available = text === full ? budget : host.budget?.verified ?? budget;
+      const tokens = optionalCost(text, available, host);
+      if (!tokens) continue;
+      this.remaining.set(hit.cut, (this.remaining.get(hit.cut) ?? recallAllowance(hit.cut.saved)) - tokens);
+      const other = text === full ? plain : full;
+      return { text, tokens, exact, ...(host.budget?.prior.includes(other) && { alternate: other }) };
+    }
   }
 }
 

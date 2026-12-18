@@ -6,6 +6,8 @@ import { createUserMessage } from "@deepseek-ai/dsh-llm";
 import { compactCheckpointSource, toolPairingBalancedBefore, toolPairingBalancedAfter } from "@deepseek-ai/dsh-compaction";
 import { defineTool } from "@deepseek-ai/dsh-tools";
 import { GatewayPrices } from "../../src/proxy/prices.ts";
+import { periodLabels } from "./periods.js";
+import { formatCount, formatRate, summarizeStats } from "../../src/core/statistics.ts";
 import { DEFAULT_CONFIG } from "../../src/core/config.ts";
 import { maySchedule, schedule } from "../../src/core/continuity.ts";
 import { alignDshMessages, DshCompact, dshInputPressure, DSH_AUTO_RECALL } from "../../src/adapters/dsh.ts";
@@ -37,7 +39,7 @@ function checkpoint(id, text) {
 
 function makeRecall(text, refId, questionId) {
   return createUserMessage({
-    source: { kind: "live-compact-recall", form: "notice", summary: "Live Compact 自动补回历史工具证据", refId, questionId },
+    source: { kind: "live-compact-recall", form: "notice", summary: "Live Compact 自动补回会话证据", refId, questionId },
     content: [{ type: "text", text }],
   });
 }
@@ -45,7 +47,7 @@ function makeRecall(text, refId, questionId) {
 function describeActivity(scope, { requests, compactedRequests, recallRequests, recallTokens }) {
   const percent = n => (100 * n / requests).toFixed(1) + "%";
   return `${scope} ${requests} 步触发 ${compactedRequests} 批（${percent(compactedRequests)}），`
-    + `${recallRequests} 步自动补回证据（${percent(recallRequests)}），约 ${recallTokens} tokens。`;
+    + `${recallRequests} 步自动补回证据（${percent(recallRequests)}），约 ${formatCount(recallTokens)} tokens。`;
 }
 
 // DSH commits the prompt after pre-step and streams replies before turn/end.
@@ -132,6 +134,7 @@ function verifiedResult(source) {
 
 function describeDecision(d) {
   if (!d) return [];
+  const tokens = value => value == null ? "未知" : formatCount(value);
   const reason = {
     "backup-failed": "备份失败，已保留原文",
     "unknown-window": "等待当前模型窗口", "below-min-tokens": "未达最低输入量", "below-pressure": "窗口压力低",
@@ -143,17 +146,17 @@ function describeDecision(d) {
     compacted: "已压缩", "step-failed": "处理失败，详见插件日志",
   }[d.reason] ?? d.reason;
   return [
-    "上一步 " + reason + "，上下文 " + (d.total ?? "未知") + " / " + (d.window ?? "未知") + " tokens。",
-    ...(d.pendingTokens || d.inputMargin ? ["其中待发消息约 " + (d.pendingTokens ?? 0) +
-      " tokens，按上次用量为新增内容预留 " + (d.inputMargin ?? 0) + " tokens。"] : []),
-    ...(d.growth ? ["近期每轮增长约 " + d.growth + "，预计达到 " + d.projected + " tokens。"
+    "上一步 " + reason + "，上下文 " + tokens(d.total) + " / " + tokens(d.window) + " tokens。",
+    ...(d.pendingTokens || d.inputMargin ? ["其中待发消息约 " + tokens(d.pendingTokens ?? 0) +
+      " tokens，按上次用量为新增内容预留 " + tokens(d.inputMargin ?? 0) + " tokens。"] : []),
+    ...(d.growth ? ["近期每轮增长约 " + tokens(d.growth) + "，预计达到 " + tokens(d.projected) + " tokens。"
       + (d.predictive ? "已按预测调整。" : "")] : []),
     ...(d.reason === "cooldown" ? ["常规冷却还剩 " + d.cooldownRemaining + " 步。"] : []),
-    ...(d.eligibleTokens !== undefined ? ["可选 " + d.eligibleTokens + "，保护 " + d.protectedTokens +
-      "，计划释放 " + (d.plannedSavings ?? 0) + " tokens。"] : []),
-    ...(d.recallTokens ? ["按任务补回约 " + d.recallTokens + " tokens。"] : []),
+    ...(d.eligibleTokens !== undefined ? ["可选 " + tokens(d.eligibleTokens) + "，保护 " + tokens(d.protectedTokens) +
+      "，计划释放 " + tokens(d.plannedSavings ?? 0) + " tokens。"] : []),
+    ...(d.recallTokens ? ["按任务补回约 " + tokens(d.recallTokens) + " tokens。"] : []),
     ...(d.cacheRatio !== undefined ? ["缓存读取单价为普通输入的 " + (100 * d.cacheRatio).toFixed(2) + "%。"] : []),
-    ...(d.warmTokens ? ["改写可能影响约 " + d.warmTokens + " tokens 的缓存。"] : []),
+    ...(d.warmTokens ? ["改写可能影响约 " + tokens(d.warmTokens) + " tokens 的缓存。"] : []),
   ];
 }
 
@@ -211,6 +214,21 @@ function commitBatch(session, turn, signal, cuts, committed) {
 export function apply(ctx, config) {
   const compact = new DshCompact({
     ...config, shadowDir: join(process.env.DSH_HOME || join(homedir(), ".dsh"), name),
+  });
+  // DSH restricts exact Fetch routes to the owner. Headless has no connection.
+  ctx.inject(["connection"], scope => {
+    scope.connection.fetch.register({
+      path: "/api/live-compact.stats", methods: ["GET"], requestBody: "buffered",
+      async fetch() {
+        try {
+          return Response.json(summarizeStats(compact.store.readStats(true), "dsh"), {
+            headers: { "Cache-Control": "no-store" },
+          });
+        } catch {
+          return new Response(null, { status: 500 });
+        }
+      },
+    });
   });
   const catalog = new GatewayPrices();
   const cutSinceReply = new WeakSet();
@@ -282,9 +300,9 @@ export function apply(ctx, config) {
           };
           states.set(session, state);
         }
-        // Do not query prices on short sessions, on a manual price override,
-        // or when high pressure already takes precedence over cache payback.
-        const prices = modelWindow && compact.config.cacheReadRatio === undefined && totalTokens < contextWindow * .75
+        // Reprice follow-up questions after a high-water batch until emergency pressure.
+        const priceLimit = state.highWater && pendingTask ? .85 : .75;
+        const prices = modelWindow && compact.config.cacheReadRatio === undefined && totalTokens < contextWindow * priceLimit
           ? await catalog.magpie(modelSelection) : null;
         if (busy.has(session) || session.seq !== logRevision || signal.aborted) return decision;
         const messages = alignDshMessages(session.deriveMessages(), nodes, session.surface);
@@ -347,7 +365,8 @@ export function apply(ctx, config) {
     recentSteps.set(session, recent);
     try {
       compact.store.recordRequestStats({
-        agent: "dsh", modified: newCuts > 0, newCuts, replayedCuts: 0, savedTokens,
+        agent: "dsh", model: modelSelection?.model, modified: newCuts > 0, newCuts, replayedCuts: 0, savedTokens,
+        originalTokens: committed.reduce((sum, cut) => sum + cut.originalTokens, 0),
         compactMs: performance.now() - started, decision: diagnostics,
       });
     } catch (error) {
@@ -407,7 +426,12 @@ export function apply(ctx, config) {
           recallTokens: recent.reduce((sum, step) => sum + step.recallTokens, 0),
         })
         : "本次加载后暂无会话数据。";
-      const s = compact.store.readStats();
+      let s;
+      try {
+        s = compact.store.readStats(true);
+      } catch {
+        return { kind: "error", text: "无法读取本机统计，请检查 stats.json。" };
+      }
       let storage;
       try {
         const { bytes, maxBytes } = compact.store.cleanup();
@@ -417,17 +441,29 @@ export function apply(ctx, config) {
         ctx.logger.warn("Live Compact storage status unavailable: " + error.message);
         storage = "备份容量暂时不可用。";
       }
-      const hit = s.totalInputTokens ? (100 * s.totalCacheReadTokens / s.totalInputTokens).toFixed(1) + "%" : "暂无数据";
+      const summary = summarizeStats(s, "dsh");
+      const { measured } = summary;
       // DSH only offers an expandable command body for multiline results.
       const text = [
-        `本机累计估算减少 ${s.totalSavedTokens} tokens，${s.modifiedRequests} 批，${s.totalNewCuts} 张卡。`,
-        `缓存读取占比 ${hit}。`,
-        s.activity.requests ? describeActivity("本机自开始统计以来", s.activity) : "暂无压缩触发与自动补回统计。",
+        `本机累计估算减少 ${formatCount(s.totalSavedTokens)} tokens，${formatCount(s.modifiedRequests)} 批，${formatCount(s.totalNewCuts)} 张卡。`,
+        ...summary.models.map(m =>
+          `模型 ${m.model ?? "未归属"} · 压缩 ${formatCount(m.batches)} 次，估算节省 ${formatCount(m.savedTokens)} tokens。`),
+        ...(summary.trackingSince
+          ? [`分时统计始于 ${summary.trackingSince.replace("T", " ")}（本机时间）。`,
+            ...summary.periods.map(p => `${periodLabels[p.period]}压缩 ${formatCount(p.batches)} 次，估算节省 ${formatCount(p.savedTokens)} tokens。`)]
+          : ["暂无分时记录，新版首次处理请求后开始统计。"]),
+        measured.batches
+          ? `压缩率 ${formatRate(summary.compressionRate)}（已计量 ${formatCount(measured.batches)} 批，原文 ${formatCount(measured.originalTokens)} → 摘录 ${formatCount(measured.cardTokens)} tokens）。`
+          : "压缩率暂无数据，下一批压缩后开始计量。",
+        `累计触发率 ${formatRate(summary.triggerRate, "暂无数据")}，缓存读取占比 ${formatRate(summary.cacheReadRate, "暂无数据")}。`,
+        s.activity.requests
+          ? `本机已跟踪补回的 ${formatCount(s.activity.requests)} 步中，${formatCount(s.activity.recallRequests)} 步自动补回证据（${formatRate(s.activity.recallRate)}），约 ${formatCount(s.activity.recallTokens)} tokens。`
+          : "暂无自动补回统计。",
         local,
         ...describeChecks(recent),
         ...describeDecision(decisions.get(agent?.session)),
         storage,
-        `最低门槛 ${compact.config.minTokens} tokens，按窗口压力保护最近至少 ${Math.max(5, compact.config.keepRounds)} 轮，常规冷却 ${compact.config.cooldownSteps} 步。`,
+        `最低门槛 ${formatCount(compact.config.minTokens)} tokens，按窗口压力保护最近至少 ${Math.max(5, compact.config.keepRounds)} 轮，常规冷却 ${compact.config.cooldownSteps} 步。`,
       ].join("\n");
       return { kind: "success", text };
     },

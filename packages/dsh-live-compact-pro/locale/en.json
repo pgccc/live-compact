@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Live Compact Pro",
-    "description": "Compact older tool results locally, preserve recent steps and recall original lines on demand. Use /live-compact for stats.",
+    "description": "Compact older tool results locally, preserve recent steps and recall original lines on demand. Open Settings → Live Compact for totals or use /live-compact for session details.",
     "detail": "README.md"
   }
 }

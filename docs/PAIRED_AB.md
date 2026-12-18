@@ -75,7 +75,7 @@ node scripts/paired-ab.mjs --report .build/paired/post-cut-run > .build/paired/p
 - Gin 1.10.0、Click 8.1.8、Zod 3.25.76、Lodash 4.17.21 每轮各开两条独立会话。相邻轮次交换执行顺序。每条先审阅六批共 21 份源码和 3 份合成日志，再连续答 13 题。编号随项目和轮次变化。源码按去除首尾空白后的整行比较。JSON 按解析后的类型、值、字段集合和数组顺序比较。
 - 配对键为项目、轮次和轮内请求序号。核对模型、题面、预期答案和题型。两侧都成功才进入配对，费用包括配对的摘要请求。失败和缺对数见 excluded。可用 byProject、byType 和 byRound 检查结果能否复现。onlyA 和 onlyB 是单边答对的题数，同一会话内的题目有关联。
 - sessionTrigger 只统计满 19 个请求的完整配对会话。stepTrigger 以宿主决策步为分母，含工具步骤。一次实际新增多张卡只计一步。candidateSteps 包含评估后推迟的候选，cacheDeferredSteps 单列缓存保护。changedNotices 忽略动态卡号后比较独立通知。
-- visibleAccuracy 和 falseRefusal 限定为 3 道源码事实题及 5 道日志事实题，且本题之前的模型可见历史包含全部答案锚点。只答 UNKNOWN 算误拒答。noticeAccuracy 进一步要求本轮独立通知包含全部锚点。锚点可见仅说明内容已送达，无法证明答案一定来自这份通知。两道缺失题、三道结构化任务单独计分。
+- visibleAccuracy 和 falseRefusal 限定为 3 道源码事实题及 5 道日志事实题，且本题之前的模型可见历史包含全部答案锚点。只答 UNKNOWN 算误拒答。noticeAccuracy 进一步要求本轮独立通知包含全部锚点。同一批通知命中题中，`noticeFalseRefusal` 统计只回答 UNKNOWN 的比例，`verifiedNoticeFalseRefusal` 进一步限定为明确记录本轮通知已通过唯一性核验的题目（需 `--post-cut`）。分母为空时比率为 null。锚点可见仅说明内容已送达，无法证明答案一定来自这份通知。两道缺失题、三道结构化任务单独计分。
 - overWindow 用可计量的成功请求中输入与输出之和超过目录窗口的比例。失败请求另列，不能据此推断窗口极限。usage.estimatedUSD 按实际输入扣除缓存部分后分别计价，再加输出费。缺少价格或用量显示 null，不能当作供应商账单。
 
 ## 运行时统计

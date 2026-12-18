@@ -30,6 +30,16 @@ import type {
   UsageObservation,
 } from "./types.js";
 
+function statsModel(meta: RequestMeta, body: Record<string, unknown>): string | undefined {
+  if (meta.model) return meta.model;
+  if (typeof body.model === "string" && body.model) return body.model;
+  // Native Gemini routes identify the model in the path. Never retain query parameters.
+  if (meta.protocol === "gemini") {
+    const path = meta.upstreamUrl?.split("?", 1)[0];
+    return path?.match(/\/models\/([^/]+):(?:streamGenerateContent|generateContent)$/)?.[1];
+  }
+}
+
 function computeSpanHash(items: CanonicalItem[], start: number, end: number): string {
   const fps: string[] = [];
   for (let i = start; i <= end; i += 1) fps.push(items[i]!.fingerprint);
@@ -86,16 +96,18 @@ export class LiveCompactEngine {
     const finish = (
       result: Omit<CompactOutcome, "compactMs">,
       newSavedTokens = 0,
+      originalTokens = 0,
     ): CompactOutcome => {
       const compactMs = performance.now() - startedAt;
       const decision = result.decision ?? { reason: result.skippedReason, total: result.totalTokensBefore };
       if (this.config.enabled) {
         this.store.recordRequestStats({
           agent: meta.agent,
+          model: result.newCuts ? statsModel(meta, body) : undefined,
           modified: result.modified,
           newCuts: result.newCuts,
           replayedCuts: result.replayedCuts,
-          savedTokens: newSavedTokens,
+          savedTokens: newSavedTokens, originalTokens,
           rewriteTokens: result.rewriteTokens,
           compactMs, decision,
         });
@@ -526,6 +538,7 @@ export class LiveCompactEngine {
         skippedReason: modified ? undefined : decision.reason,
       },
       newSavedTokens,
+      ledger.cuts.slice(replayedCuts).reduce((sum, cut) => sum + cut.originalTokens, 0),
     );
   }
 

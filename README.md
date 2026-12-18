@@ -7,7 +7,15 @@
 - **Codex CLI** & **Codex Desktop**（OpenAI Responses API：`/v1/responses`、`/backend-api/codex/responses`）
 - **Claude Code CLI** & **Claude Desktop**（Anthropic Messages API：`/v1/messages`，含 Code / Chat / Cowork）
 - **Antigravity (AGY App / CLI / IDE)**（网关模式走 OpenAI Chat / Gemini API 实现完整滞后回切；1P Google 登录模式走官方 `PostToolUse` Hook 实现入口大输出压缩）
-- **DeepSeek Harness (DSH)**（[原生插件安装与市场测试](packages/dsh-live-compact-pro/README.md)，在 DSH 内直接处理工具历史，输入 `/live-compact` 查看统计，`/live-compact-answer` 本地核验最近一次精确提问）
+- **DeepSeek Harness (DSH)**（[原生插件安装与市场测试](packages/dsh-live-compact-pro/README.md)，在 DSH 内直接处理工具历史，在「设置 → Live Compact」查看累计统计，输入 `/live-compact` 查看会话详情，`/live-compact-answer` 本地核验最近一次精确提问）
+
+## 版本特性 · Node.js 1.1.3 与 DSH 0.2.9
+
+- **Node.js 命令行**。用 `npx --yes live-compact@1.1.3 status --period 7d` 查看最近七天的压缩次数和节省量。支持按模型查看统计，加入 `--json` 可读取完整数值。
+- **DSH 证据召回**。精确核验的原文仍然可见、此前回答正确时，连续或隔轮追问可复用证据。若来源卡余额不足，唯一核验的日志编号、源码原行和简单配置值可借用其他可见卡的余额。每题最多 512 tokens，会话可见通知合计最多 4,096 tokens。不会自动重试推理。
+- **DSH 统计**。在「设置 → Live Compact」查看今天、最近 7 天和 30 天的趋势及各模型明细。见[插件安装说明](packages/dsh-live-compact-pro/README.md)。
+
+[最新长会话对照](docs/DSH_STABILITY.md)中，DSH 新版答对 68/68，发出 29 次通知，基线答对 68/68，发出 36 次。真实请求未触发精确查询借用，该路径另用离线压力测试验证。
 
 ## 一条命令接入 Codex
 
@@ -28,7 +36,7 @@ npx --yes live-compact@latest init
 | 需要时使用 | 命令 |
 |---|---|
 | 预览安装，不改客户端配置 | `npx --yes live-compact@latest init --dry-run` |
-| 查看服务 | `npx --yes live-compact@latest status` |
+| 查看压缩效果与服务状态 | `npx --yes live-compact@latest status` |
 | 查看统计 | `npx --yes live-compact@latest stats` |
 | 撤销并移除自启、运行文件 | `npx --yes live-compact@latest uninstall` |
 
@@ -58,6 +66,30 @@ npx --yes live-compact@latest run codex
 ## 预测调度与本地诊断
 
 默认启用 `predictive`。取最近用户问题和最后检查点之后的最近 3 个完整工具轮，以 token 数中位数估算未来至多 3 轮的增量。样本不足时沿用静态策略。进入常规合并区后，预计达到窗口 85% 会提高释放目标，预计达到 95% 可在至少 2 轮后提前处理。上批属于高压或预测提前触发时，须当前未满窗、预计将满窗且已过半个冷却期（至少 3 轮）才能提前处理。证据保护和最低收益仍按实际占用判断，成本门槛与卡片上限照常生效。`run`、`start` 支持 `--no-predictive`，也可以设置 `predictive: false` 或 `LIVE_COMPACT_PREDICTIVE=false`。
+
+### 查看压缩效果
+
+`live-compact status` 分别读取 DSH（`$DSH_HOME/dsh-live-compact-pro`，默认在 `~/.dsh` 下）和默认存储目录（可用 `LIVE_COMPACT_DIR` 指定）的统计，最后显示代理服务状态。DSH 独立运行，无需启动代理。只看服务可运行 `live-compact service status`。从源码构建后也可以运行 `node dist/cli.js status`。
+
+达到 10,000 的计数用 K、M、B、T 简写，最多保留两位小数。悬停统计页中的简写数字或使用 `--json` 可查看完整值。
+
+`status` 同时列出今天、最近 7 天和最近 30 天的压缩次数与估算节省量。趋势从左到右由早到晚，`·` 表示 0。使用 `--period` 可展开指定时段，支持与 `--json` 组合。
+
+```sh
+live-compact status --period today  # 今天，按小时
+live-compact status --period 7d     # 最近 7 天，按天
+live-compact status --period 30d    # 最近 30 天，按天
+```
+
+DSH 插件 0.2.7 起，「设置 → Live Compact」提供相同的趋势图。按宿主本地自然日统计，最近 7 天和 30 天均含今天。新版首次处理请求时开始记录，旧数据只计入累计值。仅保留最近 30 天的每日汇总和今天的每小时汇总，分时计数不包含消息内容。JSON 中 `stats.trackingSince` 为本地起始时间，`stats.periods` 中每项包含 `period`、`batches`、`savedTokens` 和按时间升序排列的 `points`。
+
+**按模型统计**。运行 `live-compact status` 查看累计模型明细，添加 `--period today`、`--period 7d` 或 `--period 30d` 查看指定时段。DSH 插件 0.2.9 起同样支持。只统计该步新增的压缩，按当时选中的模型归属，不因切换模型或重放旧卡重复计算。模型名去掉路由前缀后同名合并。旧版和缺少可用模型名的节省量归入「未归属」。`status --json` 中 `stats.models` 是累计明细，`stats.periods[].models` 是分时段明细。每行含 `model`、`batches` 和 `savedTokens`，其中 `model: null` 表示未归属。
+
+- **压缩次数**按新增压缩的批次数计算，同一步生成多张卡计一次。旧代理数据只统计能区分新增和重放的批次。
+- **压缩率**为已计量批次的总节省量除以被替换原文的总 token 数。历史节省量照常显示，缺少原文计量的旧批次不参与计算。节省量已扣除摘录卡开销，不能直接换算为账单减免。
+- **触发率**为新增压缩的步骤占全部已跟踪步骤的比例。仅记录成功替换的 AGY 钩子不参与该比例。
+
+`live-compact status --json` 保留原服务字段，新增 `compression` 数组。每项含 `source`、`dir` 和 `stats`，比例用 0 到 1 的小数表示，缺少分母时为 `null`。没有统计文件的来源会省略，文件不可读时该项 `stats` 为 `null`。
 
 `stats.activity` 分别展示新增压缩触发率和自动补回证据的请求占比。要核对模型收到证据后是否答对，可运行[跨项目长会话配对回归](docs/PAIRED_AB.md)，默认离线。
 

@@ -236,6 +236,9 @@ export interface UsageObservation {
 }
 
 export interface GlobalStats {
+  history?: import("./history.js").History;
+  /** Only new compaction batches with known model labels, excluding replays. */
+  byModel: import("./history.js").ModelCounts;
   lastDecision?: DecisionDiagnostics;
   /** Only requests recorded since these counters became available. Rates are fractions. */
   activity: {
@@ -247,6 +250,10 @@ export interface GlobalStats {
     triggerRate: number | null;
     recallRate: number | null;
   };
+  /** New batches only, excluding replay. Older proxy records may lack batch counts. */
+  totalBatches: number;
+  /** Paired totals from committed batches with measured original spans. */
+  compression: { batches: number; originalTokens: number; savedTokens: number };
   totalRequests: number;
   modifiedRequests: number;
   totalNewCuts: number;

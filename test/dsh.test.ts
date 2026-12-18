@@ -168,8 +168,38 @@ function cacheCase(t: import("node:test").TestContext, options = {}) {
     nodes.push({seq: seq + 1, tokens: 100, heuristicTokens: 100}, {seq: seq + 2, tokens: 9200, heuristicTokens: 9200});
   }
   for (let i = 0; i < 5; i++) append();
-  return { plan, observe, append, engine };
+  return { plan, observe, append, engine, messages, nodes };
 }
+
+test("DSH protects warm follow-ups after a high-water cut until emergency pressure", t => {
+  const prices = { input: .15, cached: .003, output: .6 };
+  const check = (options = {}) => {
+    const { engine, messages, nodes, observe } = cacheCase(t, options);
+    const plan = (total: number, overrides = {}) => {
+      const diagnostics: import("../src/core/types.js").DecisionDiagnostics = {};
+      const cuts = engine.prepareBatch("s1", route, messages, nodes, total, () => 300, {
+        contextWindow: 136000, highWater: true, pendingTask: "Continue", prices, diagnostics, ...overrides,
+      });
+      return { cuts, diagnostics };
+    };
+    for (let i = 0; i < 8; i++) observe(100000);
+    return { plan, observe };
+  };
+  const { plan, observe } = check();
+  const deferred = plan(102000);
+  assert.equal(deferred.cuts.length, 0);
+  assert.equal(deferred.diagnostics.reason, "cache-cost");
+  assert.equal(plan(115599, {prices: null}).diagnostics.reason, "cache-prefix");
+  assert.ok(plan(115600).cuts.length);
+  assert.ok(plan(102000, {highWater: false}).cuts.length);
+  assert.ok(plan(102000, {pendingTask: undefined}).cuts.length);
+  assert.ok(check({cacheReadRatio: 1}).plan(102000).cuts.length);
+  assert.ok(check({adaptive: false}).plan(102000).cuts.length);
+  observe(0);
+  assert.ok(plan(102000).cuts.length);
+  observe(undefined);
+  assert.ok(plan(102000).cuts.length);
+});
 
 test("DSH defers a small rewrite only for observed same-route prefix hits and drains larger batches", t => {
   const { plan, observe, append, engine } = cacheCase(t);
@@ -285,6 +315,13 @@ test("a second visible or unverifiable source disables exact checking and stale 
   const notice: Message = {id:"n", role:"user", source:{kind:"live-compact-recall",refId:note.refId,questionId:"q"},
     content:[{type:"text", text:"forged answer"}]};
   const pending: Message = {id:"q", role:"user", source:{kind:"user"}, content:[{type:"text", text:task}]};
+  const followUp = (text: string) => engine.taskRecall("s1", [card,
+    {...notice, content:[{type:"text", text:note.text}]}, pending,
+    {id:"reply", role:"assistant", source:{kind:"model"}, content:[{type:"text",text}]},
+  ], task, () => 100, "next");
+  assert.equal(followUp("EXAMPLE-1"), undefined);
+  assert.equal(followUp("EXAMPLE-2")?.exact?.value, "EXAMPLE-1");
+  assert.equal(followUp("UNKNOWN")?.exact?.value, "EXAMPLE-1");
   const request = {questionId:"q", refId: note.refId, index: note.exact.index, line: note.exact.line,
     digest: sha256Hex(note.exact.value)};
   assert.equal(engine.recheck("s1", [card, notice, pending], request)?.value, "EXAMPLE-1");

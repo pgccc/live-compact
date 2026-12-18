@@ -173,6 +173,17 @@ test("post-cut metrics require shared removed sources and never substitute a loc
     ...(r.arm === "C" && refused),
   }));
   const metrics = () => summarize(rows).overall.postCut;
+  const results = () => summarize(rows).overall;
+  assert.equal(results().A.noticeFalseRefusal.rate, null);
+  assert.equal(results().B.noticeFalseRefusal.rate, 0);
+  assert.equal(results().C.noticeFalseRefusal.rate, 1);
+  assert.equal(results().C.verifiedNoticeFalseRefusal.rate, null);
+  rows[2].events[0].verified = true;
+  assert.equal(results().C.verifiedNoticeFalseRefusal.rate, 1);
+  rows[2].hit = [false];
+  assert.equal(results().C.verifiedNoticeFalseRefusal.rate, null);
+  assert.equal(results().C.noticeFalseRefusal.rate, null);
+  rows[2].hit = [true];
   assert.equal(metrics().archived.A.count, 1);
   assert.equal(metrics().archived.C.count, 0);
   assert.equal(metrics().noticeOnlyFacts.C.total, 1);

@@ -1,6 +1,6 @@
 {
   "name": "dsh-live-compact-pro",
-  "version": "0.2.5",
+  "version": "0.2.9",
   "description": "Live Compact Pro · 本地压缩旧工具输出，保留近期步骤，按需回查原文。Native tool history compaction for DeepSeek Harness.",
   "license": "MIT",
   "author": "pgccc",
@@ -15,7 +15,7 @@
     "bundle": { "patch": "./cordis.patch.yml" },
     "client": {
       "platform": "web",
-      "inject": ["@deepseek-ai/dsh-client-ui-commands", "@deepseek-ai/dsh-client-ui-layout", "@deepseek-ai/dsh-client-ui-renderer"],
+      "inject": ["@deepseek-ai/dsh-client-ui-commands", "@deepseek-ai/dsh-client-ui-layout", "@deepseek-ai/dsh-client-ui-renderer", "@deepseek-ai/dsh-client-ui-settings"],
       "external": ["react", "@deepseek-ai/dsh-client-store", "@deepseek-ai/dsh-client-ui-primitives/client"]
     }
   },

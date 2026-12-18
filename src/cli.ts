@@ -21,6 +21,8 @@ import { fileURLToPath } from "node:url";
 import * as zlib from "node:zlib";
 import { runAgyHookFromStdin } from "./adapters/agy-hook.js";
 import { resolveConfig } from "./core/config.js";
+import { periods, type Period } from "./core/history.js";
+import { formatCount, formatRate, summarizeStats } from "./core/statistics.js";
 import { ShadowStore } from "./core/shadow.js";
 import { modelLabel } from "./core/tokens.js";
 import { parseCatalog } from "./proxy/prices.js";
@@ -131,7 +133,7 @@ function printHelp(): void {
 
 Quick Start (No Magpie required):
   live-compact init [--dry-run]                   Install persistent Codex integration for this user
-  live-compact status                             Check auto-start and health
+  live-compact status [--period today|7d|30d] [--json]  Show compression totals, trends and service health
   live-compact uninstall [--dry-run]              Remove the Codex integration created by init
   live-compact run <claude|codex|agy> [args...]   Zero-config wrapper (ephemeral proxy, zero config edits)
   live-compact enable [all|codex|claude|agy]      Install auto-start daemon + safe snapshot-backed client setup
@@ -531,7 +533,90 @@ async function cmdDisable(positional: string[], flags: Record<string, string | b
   }
 }
 
-async function cmdService(positional: string[], flags: Record<string, string | boolean>): Promise<void> {
+function compressionStatus(period?: Period) {
+  const cfg = resolveConfig();
+  const dsh = resolve(process.env.DSH_HOME || join(homedir(), ".dsh"), "dsh-live-compact-pro");
+  const local = resolve(cfg.shadowDir);
+  const sources = { dsh, default: local };
+  return (["dsh", "default"] as const).flatMap(source => {
+    const dir = sources[source];
+    if (source === "default" && dir === dsh) return [];
+    if (!existsSync(join(dir, "stats.json"))) return [];
+    let stats;
+    try {
+      stats = summarizeStats(new ShadowStore(dir, cfg.shadowMaxBytes).readStats(true), source);
+      if (period) stats.periods = stats.periods.filter(item => item.period === period);
+    } catch {
+      stats = null;
+    }
+    return [{ source, dir, stats }];
+  });
+}
+
+function sparkline(values: number[]) {
+  const peak = Math.max(...values);
+  const levels = "▁▂▃▄▅▆▇█";
+  return values.map(n => n ? levels[Math.ceil(n * levels.length / peak) - 1] : "·").join("");
+}
+
+function printTrends(stats: ReturnType<typeof summarizeStats>, detail: boolean) {
+  if (!stats.trackingSince) {
+    console.log("  Trends          : No dated statistics yet. Tracking starts with the updated plugin or CLI.");
+    return;
+  }
+  const labels = { today: "Today", "7d": "Last 7 days", "30d": "Last 30 days" };
+  const row = (label: string, batches: number, tokens: number) =>
+    `    ${label.padEnd(13)} ${formatCount(batches).padStart(6)} ${batches === 1 ? "batch  " : "batches"}  ${formatCount(tokens).padStart(12)} saved tokens`;
+  console.log(`  Trends          : Local time, tracking since ${stats.trackingSince.replace("T", " ")}`);
+  for (const { period, batches, savedTokens, points } of stats.periods) {
+    console.log(row(labels[period], batches, savedTokens));
+    if (!detail && period !== "30d") continue;
+    if (points.length > 1) {
+      console.log(`    Batches       ${sparkline(points.map(p => p.batches))}  (${period === "today" ? "hourly" : "daily"})`);
+      console.log(`    Saved tokens  ${sparkline(points.map(p => p.savedTokens))}`);
+    }
+    if (detail) for (const p of points) {
+      const time = period === "today" ? p.time.slice(11) + ":00" : p.time;
+      console.log(row(time, p.batches, p.savedTokens));
+    }
+  }
+}
+
+function printModels(rows: ReturnType<typeof summarizeStats>["models"], period = "all time") {
+  if (!rows.length) return;
+  console.log(`  By model (${period})`);
+  for (const { model, batches, savedTokens } of rows) {
+    console.log(`    ${model ?? "Unattributed"}  ${formatCount(batches)} ${batches === 1 ? "batch" : "batches"}  ${formatCount(savedTokens)} saved tokens`);
+  }
+}
+
+function printCompression(reports: ReturnType<typeof compressionStatus>) {
+  if (!reports.length) console.log("Live Compact · No local or DSH statistics recorded yet.\n");
+  for (const { source, dir, stats } of reports) {
+    console.log(`Live Compact · ${source === "dsh" ? "DSH" : "Default"} (${dir})`);
+    if (!stats) {
+      console.log("  Unable to read stats.json.\n");
+      continue;
+    }
+    const m = stats.measured;
+    const sample = m.batches
+      ? `${formatCount(m.originalTokens)} → ${formatCount(m.cardTokens)} tokens across ${formatCount(m.batches)} measured batches`
+      : "requires a batch measured by the updated plugin or CLI";
+    const scope = source === "dsh" ? "batches" : "tracked batches";
+    console.log(`  Compactions     : ${formatCount(stats.batches)} ${scope} | ${formatCount(stats.cards)} cards`);
+    console.log(`  Saved tokens    : ${formatCount(stats.savedTokens)} (estimated)`);
+    console.log(`  Compression rate: ${formatRate(stats.compressionRate)} (${sample})`);
+    console.log(`  Trigger rate    : ${formatRate(stats.triggerRate)} (${formatCount(stats.triggered)}/${formatCount(stats.tracked)} tracked steps)`);
+    console.log(`  Cache read      : ${formatRate(stats.cacheReadRate)}`);
+    const selected = stats.periods.length === 1 ? stats.periods[0] : undefined;
+    printTrends(stats, !!selected);
+    printModels(selected?.models ?? stats.models, selected?.period);
+    if (stats.updatedAt) console.log(`  Last updated    : ${stats.updatedAt}`);
+    console.log();
+  }
+}
+
+async function cmdService(positional: string[], flags: Record<string, string | boolean>, reports?: ReturnType<typeof compressionStatus>): Promise<void> {
   const action = positional[0]?.toLowerCase();
   const dryRun = Boolean(flags["dry-run"]);
   const port = typeof flags.port === "string" ? Number(flags.port) : undefined;
@@ -541,8 +626,9 @@ async function cmdService(positional: string[], flags: Record<string, string | b
   if (!action || action === "status") {
     const status = await getServiceStatus(svcPaths, port);
     if (flags.json) {
-      process.stdout.write(`${JSON.stringify(status, null, 2)}\n`);
+      process.stdout.write(`${JSON.stringify({ ...status, compression: reports }, null, 2)}\n`);
     } else {
+      if (reports) printCompression(reports);
       process.stdout.write(
         `Service (${status.platform}): ${status.installed ? "installed" : "not installed"}\n` +
           `  path   : ${status.servicePath || "(unsupported platform)"}\n` +
@@ -780,9 +866,10 @@ function cmdStats(flags: Record<string, string | boolean>): void {
     return;
   }
 
+  const summary = summarizeStats(stats, "default");
   const a = stats.activity;
   const frequency = (n: number, rate: number | null) =>
-    rate === null ? "N/A" : `${n}/${a.requests} (${(rate * 100).toFixed(1)}%)`;
+    rate === null ? "N/A" : `${formatCount(n)}/${formatCount(a.requests)} (${(rate * 100).toFixed(1)}%)`;
   const hitRate =
     stats.totalInputTokens > 0
       ? `${((stats.totalCacheReadTokens / stats.totalInputTokens) * 100).toFixed(1)}%`
@@ -790,29 +877,32 @@ function cmdStats(flags: Record<string, string | boolean>): void {
 
   process.stdout.write(
     `Live Compact Stats (${cfg.shadowDir})\n` +
-      `  Requests       : ${stats.totalRequests} (${stats.modifiedRequests} modified)\n` +
+      `  Requests       : ${formatCount(stats.totalRequests)} (${formatCount(stats.modifiedRequests)} modified)\n` +
       `  New compaction : ${frequency(a.compactedRequests, a.triggerRate)} tracked requests\n` +
-      `  Auto recall    : ${frequency(a.recallRequests, a.recallRate)} tracked requests | Inserted tokens (est.): ${a.recallTokens.toLocaleString()}\n` +
-      `  New cuts       : ${stats.totalNewCuts} | Replayed cuts: ${stats.totalReplayedCuts}\n` +
-      `  Saved tokens   : ${stats.totalSavedTokens.toLocaleString()}\n` +
-      `  Rewrite tokens : ${stats.totalRewriteTokens.toLocaleString()}\n` +
+      `  Auto recall    : ${frequency(a.recallRequests, a.recallRate)} tracked requests | Inserted tokens (est.): ${formatCount(a.recallTokens)}\n` +
+      `  New cuts       : ${formatCount(stats.totalNewCuts)} | Replayed cuts: ${formatCount(stats.totalReplayedCuts)}\n` +
+      `  Compression    : ${formatRate(summary.compressionRate)} (${formatCount(summary.measured.batches)} measured batches)\n` +
+      `  Saved tokens   : ${formatCount(stats.totalSavedTokens)}\n` +
+      `  Rewrite tokens : ${formatCount(stats.totalRewriteTokens)}\n` +
       `  Compact time   : ${stats.totalCompactMs.toFixed(2)} ms\n` +
-      `  Upstream input : ${stats.totalInputTokens.toLocaleString()} | Cache read: ${stats.totalCacheReadTokens.toLocaleString()} (${hitRate})\n` +
-      "  Active ledgers : " + storage.activeLedgers + " | Expired: " + storage.expiredLedgers + "\n" +
-      "  Archive bytes  : " + storage.bytes + " / " + storage.maxBytes + " | Reclaimable: " + storage.reclaimableBytes + "\n",
+      `  Upstream input : ${formatCount(stats.totalInputTokens)} | Cache read: ${formatCount(stats.totalCacheReadTokens)} (${hitRate})\n` +
+      "  Active ledgers : " + formatCount(storage.activeLedgers) + " | Expired: " + formatCount(storage.expiredLedgers) + "\n" +
+      "  Archive bytes  : " + formatCount(storage.bytes) + " / " + formatCount(storage.maxBytes) + " | Reclaimable: " + formatCount(storage.reclaimableBytes) + "\n",
   );
 
   if (storage.bytes >= storage.maxBytes * .8) console.log("Storage above 80%. Preview with live-compact cleanup.");
   const d = stats.lastDecision;
   if (d) {
-    console.log("  Last decision  :", d.reason, "| Context:", d.total ?? "-", "/", d.window ?? "-", "| After:", d.after ?? "-");
-    if (d.projected !== undefined) console.log("  Growth/round   :", d.growth, "| Projected:", d.projected,
+    const tokens = (value?: number) => value === undefined ? "-" : formatCount(value);
+    console.log("  Last decision  :", d.reason, "| Context:", tokens(d.total), "/", tokens(d.window), "| After:", tokens(d.after));
+    if (d.projected !== undefined) console.log("  Growth/round   :", tokens(d.growth), "| Projected:", tokens(d.projected),
       "| Cooldown left:", d.cooldownRemaining, "| Prediction changed plan:", d.predictive);
-    if (d.keep !== undefined) console.log("  Keep rounds    :", d.keep, "| Protected tokens:", d.protectedTokens ?? "-",
-      "| Eligible:", d.eligibleTokens ?? "-", "| Target:", d.target, "| Planned savings:", d.plannedSavings ?? "-");
+    if (d.keep !== undefined) console.log("  Keep rounds    :", d.keep, "| Protected tokens:", tokens(d.protectedTokens),
+      "| Eligible:", tokens(d.eligibleTokens), "| Target:", tokens(d.target), "| Planned savings:", tokens(d.plannedSavings));
     if (d.cleanupPending) console.log("  Uncommitted archives remain. Preview with live-compact cleanup.");
-    if (d.recallTokens) console.log("  Recall tokens  :", d.recallTokens);
+    if (d.recallTokens) console.log("  Recall tokens  :", tokens(d.recallTokens));
   }
+  printModels(summary.models);
   const agents = Object.entries(stats.byAgent);
   if (agents.length > 0) {
     process.stdout.write("\nBy Agent:\n");
@@ -820,7 +910,7 @@ function cmdStats(flags: Record<string, string | boolean>): void {
       const rate =
         b.inputTokens > 0 ? `${((b.cacheReadTokens / b.inputTokens) * 100).toFixed(1)}%` : "N/A";
       process.stdout.write(
-        `  - ${name}: reqs=${b.requests}, cuts=${b.cuts}, saved=${b.savedTokens.toLocaleString()}, cache=${rate}\n`,
+        `  - ${name}: reqs=${formatCount(b.requests)}, cuts=${formatCount(b.cuts)}, saved=${formatCount(b.savedTokens)}, cache=${rate}\n`,
       );
     }
   }
@@ -893,7 +983,7 @@ async function main(): Promise<void> {
   const options: Record<string, string[]> = {
     init: ["dry-run","uninstall"],
     uninstall: ["dry-run"],
-    status: ["json"],
+    status: ["json", "period"],
     cleanup: ["days", "apply", "json"],
     list: ["limit", "json"],
     setup: ["port", "dry-run"],
@@ -925,7 +1015,10 @@ async function main(): Promise<void> {
       await setupCodex(cliEntryPath(), sub === "uninstall" || Boolean(flags.uninstall), Boolean(flags["dry-run"]));
       break;
     case "status":
-      await cmdService(["status"],flags);
+      if (flags.period !== undefined && !periods.some(p => p === flags.period)) {
+        throw Error("Expected --period today, 7d or 30d.");
+      }
+      await cmdService(["status"], flags, compressionStatus(flags.period as Period | undefined));
       break;
     case "enable":
       await cmdEnable(positional, flags);

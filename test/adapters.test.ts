@@ -80,6 +80,7 @@ describe("Magpie Hook Adapter", () => {
       const stats = store.readStats();
       assert.equal(stats.totalCacheReadTokens, 8000);
       assert.equal(stats.byAgent.claude?.cuts, 1);
+      assert.deepEqual(stats.byModel[ctx.model], { batches: 1, savedTokens: stats.totalSavedTokens });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -157,7 +158,7 @@ describe("AGY PostToolUse Ingress Hook", () => {
       // Non-error large output -> compressed + backed up
       const res = processAgyPostToolUse(
         {
-          conversationId: "conv-agy-1",
+          conversationId: "conv-agy-1", model: "gemini-test",
           transcriptPath: transcriptShort,
           stepIdx: 12,
           toolCall: { id: "toolu_agy_12", name: "run_command", args: { CommandLine: "cat server.log" } },
@@ -172,6 +173,7 @@ describe("AGY PostToolUse Ingress Hook", () => {
 
       // Verify full original is recallable from ShadowStore
       const store = new ShadowStore(dir, 64 * 1024 * 1024);
+      assert.equal(store.readStats().byModel["gemini-test"]?.batches, 1);
       const recalled = store.recall({ refId: refMatch[1]!, pattern: "line=499" });
       assert.equal(recalled.ok, true);
       assert.ok(recalled.content?.includes("line=499"));

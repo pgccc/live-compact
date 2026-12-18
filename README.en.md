@@ -13,6 +13,14 @@ Inspired by [Tranquillitatis-Lab/dsh-live-compact](https://github.com/Tranquilli
 | Antigravity (AGY app, CLI, and IDE) | Chat Completions or Gemini gateways for history compaction. With Google sign-in, the `PostToolUse` hook shortens large results as they arrive. |
 | DeepSeek Harness (DSH) | [Native plugin and local Discover installation](packages/dsh-live-compact-pro/README.md). Use `/live-compact` for statistics and `/live-compact-answer` for a local lookup from a verified backup. |
 
+## Release highlights · Node.js 1.1.3 and DSH 0.2.9
+
+- **Node.js CLI**. Run `npx --yes live-compact@1.1.3 status --period 7d` to see weekly compression counts and estimated savings by model. Add `--json` for unrounded values.
+- **DSH recall**. The plugin reuses visible evidence across turns when a previous answer matches the verified original. Unique log IDs, source lines and simple settings can draw on unused credit from other visible cards. Limits remain 512 tokens per question and 4,096 across visible notices. The plugin never retries inference automatically.
+- **DSH statistics**. Open **Settings → Live Compact** for daily, weekly and 30-day trends and per-model totals. See the [plugin guide](packages/dsh-live-compact-pro/README.md).
+
+In the [latest long-session comparison](docs/DSH_STABILITY.md), both the new plugin and the baseline scored 68/68, with 29 and 36 notices respectively. The live run did not need shared credit for exact queries. Offline stress tests covered that path.
+
 ## Set up Codex
 
 You need Node.js 22.18 or later and a working Codex installation. Persistent setup supports macOS and Linux with a systemd user service. Run this once from any directory, including a checkout of this repository.
@@ -34,7 +42,7 @@ The installer saves a standalone runtime, backs up the Codex configuration, sets
 | Task | Command |
 |---|---|
 | Preview changes | `npx --yes live-compact@latest init --dry-run` |
-| Check service health | `npx --yes live-compact@latest status` |
+| Check compression and service health | `npx --yes live-compact@latest status` |
 | View statistics | `npx --yes live-compact@latest stats` |
 | Remove the integration, login service, and runtime | `npx --yes live-compact@latest uninstall` |
 
@@ -62,6 +70,18 @@ Use `--context-window N` with `run` or `start` to override capacity. The main en
 ## Scheduling, archives and diagnostics
 
 By default the median size of the last three complete tool rounds after the latest question or checkpoint projects growth up to three rounds ahead. Insufficient samples preserve the static policy. Above the routine merge threshold a projection of 85% raises the target, and 95% permits an earlier batch after two rounds. Following a high-pressure or early batch, early action requires impending overflow from below capacity after at least half a cooldown and three rounds. Actual occupancy controls evidence protection. Cost gates and card limits still apply. Use `--no-predictive` with `run` or `start`, `predictive: false` in configuration or `LIVE_COMPACT_PREDICTIVE=false`.
+
+### Compression statistics
+
+Open **Settings → Live Compact** in DSH with plugin 0.2.6 or newer or run `live-compact status` (`node dist/cli.js status` after a source build). DSH storage under `$DSH_HOME/dsh-live-compact-pro` (default home `~/.dsh`) and the default store (`LIVE_COMPACT_DIR`) appear separately. DSH works independently of proxy health. Use `live-compact service status` for the service alone.
+
+Counts of 10,000 or more use K, M, B or T with up to two decimal places. Hover over a shortened value on the dashboard or use `--json` for exact counts.
+
+The overview compares today with the last 7 and 30 local calendar days, both including today. Use `live-compact status --period today` for hourly detail or `--period 7d` and `--period 30d` for daily detail. Add `--json` for `stats.trackingSince` (local time) and `stats.periods` with `batches`, `savedTokens` and chronological `points`. DSH plugin 0.2.7 adds the interactive chart. Tracking begins on the first request after upgrading. Only today's hourly counts and the last 30 days of daily counts are retained. Older undated savings remain in lifetime totals.
+
+`live-compact status` shows lifetime savings by model. Use `--period today`, `--period 7d` or `--period 30d` to see that interval’s breakdown. DSH plugin 0.2.9 adds the same breakdown. New batches count toward the model selected at the time of compaction. Labels omit routing prefixes and matching names are grouped. In `status --json`, `stats.models` and `stats.periods[].models` contain `model`, `batches` and `savedTokens`. A null model covers legacy records and unavailable IDs.
+
+A step creating several cards counts as one batch. Replays do not count. Compression rate divides estimated savings by original tokens across measured replacements only. Historical savings remain visible even when the original size was never recorded. Trigger rate counts steps with new cuts among tracked steps, excluding success-only AGY hooks. The `status --json` output retains service fields and adds a `compression` array of `{ source, dir, stats }` entries. Rates are fractions or `null` if unavailable. Missing files are omitted and unreadable files return `stats: null`.
 
 `stats.activity` tracks how often requests create new checkpoints and how often they include automatically recalled evidence. The [paired long-session benchmark](docs/PAIRED_AB.md) measures accuracy on questions with visible evidence. It runs offline by default.
 

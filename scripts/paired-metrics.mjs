@@ -139,6 +139,7 @@ function armMetrics(pairs, arm, prices, window) {
   const facts = questions.filter(r => factTypes.has(r.type));
   const visible = facts.filter(r => r.visible === true);
   const notices = visible.filter(r => r.events.some(hasNotice) && r.hit?.length && r.hit.every(Boolean));
+  const refused = r => r.answer.trim() === "UNKNOWN";
   const steps = rows.flatMap(r => r.events);
   const sessions = Object.values(Object.groupBy(pairs, p => p.round + "/" + p.project))
     .filter(session => session.length === sessionTypes.length);
@@ -149,7 +150,9 @@ function armMetrics(pairs, arm, prices, window) {
       r => r.usage.prompt_tokens + r.usage.completion_tokens > window),
     structuredAccuracy: rate(questions.filter(r => structuredTypes.has(r.type)), correct),
     correctRefusal: rate(questions.filter(r => missingTypes.has(r.type)), correct),
-    falseRefusal: rate(visible, r => r.answer.trim() === "UNKNOWN"),
+    falseRefusal: rate(visible, refused),
+    noticeFalseRefusal: rate(notices, refused),
+    verifiedNoticeFalseRefusal: rate(notices.filter(r => r.events.some(e => hasNotice(e) && e.verified === true)), refused),
     visibleAccuracy: rate(visible, correct),
     noticeAccuracy: rate(notices, correct),
     visibility: rate(facts, r => r.visible === true),

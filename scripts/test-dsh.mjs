@@ -175,8 +175,19 @@ try {
   const refs = currentRefs();
   assert.equal(refs.size, 1, "sustained emergency pressure bypassed cooldown");
   assert.ok(stats.totalNewCuts === priorCuts + refs.size && stats.totalSavedTokens > 0 && stats.totalCacheReadTokens > 0);
+  const [modelName] = Object.keys(stats.byModel);
+  assert.ok(modelName && !modelName.includes("/") && !modelName.startsWith("local-extract"));
+  assert.deepEqual(stats.byModel, {
+    [modelName]: { batches: stats.modifiedRequests, savedTokens: stats.totalSavedTokens },
+  });
+  assert.equal(stats.compression.batches, stats.modifiedRequests);
+  assert.equal(stats.compression.savedTokens, stats.totalSavedTokens);
+  assert.ok(stats.compression.originalTokens > stats.totalSavedTokens);
   assert.equal(stats.lastDecision.reason, "cooldown");
   assert.ok(stats.lastDecision.total >= .85 * 62000 && stats.lastDecision.total < 62000);
+  const displayedSavings = stats.totalSavedTokens.toLocaleString("en-US", {
+    notation: stats.totalSavedTokens >= 10000 ? "compact" : "standard", maximumFractionDigits: 2,
+  });
   console.log("cuts", stats.totalNewCuts, "saved", stats.totalSavedTokens, "recall OK");
   const sessionId = answer.match(/session-[a-f0-9-]+/)?.[0];
   assert.ok(sessionId, answer.slice(0, 300));
@@ -192,7 +203,10 @@ try {
         const execution = await ctx.commands.execute(agent, "/live-compact", [], new AbortController().signal);
         const result = execution?.result;
         const [summary, ...details] = (result?.text ?? "").split("\\n");
-        if (result?.kind !== "success" || !summary.includes("本机累计") || !summary.includes("${stats.totalSavedTokens} tokens")
+        if (result?.kind !== "success" || !summary.includes("本机累计") || !summary.includes("${displayedSavings} tokens")
+          || !details.some(line => line.includes("模型 ${modelName} · 压缩 ${stats.modifiedRequests} 次，估算节省 ${displayedSavings} tokens"))
+          || !["今天", "最近 7 天", "最近 30 天"].every(label => details.some(line => line.startsWith(label + "压缩 ")))
+          || !details.some(line => line.includes("压缩率 ${(100 * stats.totalSavedTokens / stats.compression.originalTokens).toFixed(1)}%"))
           || !details.some(line => line.includes("缓存读取占比")) || !ctx.commands.find(agent, "compact")) {
           throw new Error("Missing statistics or native compact command");
         }
@@ -262,6 +276,12 @@ try {
   const after = JSON.parse(await readFile(join(dshHome, pkg.name, "stats.json")));
   assert.equal(after.modifiedRequests - before.modifiedRequests, 1);
   assert.equal(after.totalNewCuts - before.totalNewCuts, 3);
+  assert.equal(after.compression.batches - before.compression.batches, 1);
+  const days = Object.values(after.history.days);
+  assert.equal(days.reduce((n, day) => n + day.batches, 0), after.modifiedRequests);
+  assert.equal(days.reduce((n, day) => n + day.savedTokens, 0), after.totalSavedTokens);
+  assert.equal(after.compression.savedTokens, after.totalSavedTokens);
+  assert.ok(after.compression.originalTokens - before.compression.originalTokens > after.totalSavedTokens - before.totalSavedTokens);
   const events = (await readFile(trace, "utf8")).trim().split("\n").map(line => JSON.parse(line));
   assert.deepEqual(events.map(e => e.type), ["compaction/start",
     "compaction/prune", "user/message", "compaction/prune", "user/message", "compaction/summary", "user/message", "compaction/end"]);
@@ -350,6 +370,7 @@ try {
     assert.equal(requests.length, 1, "checking an answer must not trigger another paid request");
     const submitted = JSON.stringify(requests[0].messages.at(-1));
     assert.ok(submitted.includes("CHECK_EVIDENCE_47") && submitted.includes("verified"), "missing verified notice");
+    assert.ok(submitted.includes("日志编号（value 字段）"), "missing field guidance");
     const { latest, direct, missing, evidenceText, manual, recordedArgs, unchanged } = JSON.parse(await readFile(evidenceStats, "utf8"));
     assert.equal(recordedArgs, false);
     assert.equal(unchanged, true);
@@ -367,6 +388,24 @@ try {
       assert.match(evidenceText, /live_compact_recall 回查卡 dsh_\w+，核对工具 #\d+ 输出第 \d+ 行/);
       assert.match(manual.text, /sample0\.txt 第 400 行.*\nCHECK_EVIDENCE_47$/);
     }
+  }
+  // Reopen on each turn. Reusing the successful notice must not generate a
+  // second one, and a failed reuse must not trigger an automatic retry.
+  for (const [task, answer, insert] of [
+    [exactTask, "CHECK_EVIDENCE_47", false],
+    ["Continue reviewing.", "OK", false],
+    [exactTask, "UNKNOWN", false],
+    [exactTask, "CHECK_EVIDENCE_47", true],
+  ]) {
+    requests.length = 0;
+    textReply = answer;
+    const result = await cli("headless", "--patch", largeWindow, "--session-id", ordinaryId, task);
+    assert.equal(requests.length, 1, "only the requested turn may call the model");
+    assert.ok(result.includes(answer));
+    const submitted = requests[0].messages;
+    assert.ok(JSON.stringify(submitted.slice(0, -1)).includes("CHECK_EVIDENCE_47"));
+    assert.equal(JSON.stringify(submitted.at(-1)).includes("[live-compact:auto-recall]"), insert,
+      "reuse until a failed answer, then recall on the next user question");
   }
   // A newer exact question with no supporting record must not fall back to
   // the earlier successful question, including after reloading the plugin.

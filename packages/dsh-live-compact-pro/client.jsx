@@ -1,4 +1,5 @@
 import * as React from "react";
+import { Dashboard } from "./dashboard.jsx";
 import { createSnapshotStore } from "@deepseek-ai/dsh-client-store";
 import { Modal } from "@deepseek-ai/dsh-client-ui-primitives/client";
 
@@ -27,6 +28,9 @@ function Statistics({ useLiveCompactResult, dismiss }) {
 }
 
 export function apply(ctx) {
+  ctx.slots.inject("settings.section", () => ctx.slots.register({
+    name: "settings.section", id: "dsh-live-compact-pro", label: "Live Compact",
+  }, Dashboard));
   const result = createSnapshotStore(null);
   // Only the submitting client receives this event. History replay must not open a dialog.
   ctx.on("command/executed", (_sessionId, name, outcome) => {

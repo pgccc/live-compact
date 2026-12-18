@@ -26,6 +26,7 @@ import { generateRefId, ShadowStore } from "../core/shadow.js";
 import { estimateTextTokens } from "../core/tokens.js";
 
 export interface AgyPostToolUseInput {
+  model?: string;
   conversationId?: string;
   transcriptPath?: string;
   stepIdx?: number;
@@ -208,11 +209,11 @@ export function processAgyPostToolUse(
 
   const savedTokens = Math.max(0, originalTokens - estimateTextTokens(card.text));
   store.recordRequestStats({
-    agent: "agy",
+    agent: "agy", model: input.model,
     modified: true,
     newCuts: 1,
     replayedCuts: 0,
-    savedTokens,
+    originalTokens, savedTokens,
   });
   store.appendCutLog({
     sessionKey,

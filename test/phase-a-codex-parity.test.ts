@@ -144,8 +144,8 @@ it("records the suffix after the first new cut and zero rewrite tokens on replay
   const first = engine.processRequest(codexBody(4), meta);
   const body = codexBody(5);
   body.input.push({ type: "message", role: "assistant", content: "Still working." });
-  const second = engine.processRequest(body, meta);
-  const replay = engine.processRequest(body, meta);
+  const second = engine.processRequest(body, { ...meta, model: "tenant/another-model" });
+  const replay = engine.processRequest(body, { ...meta, model: "replay-only" });
   assert.equal(short.rewriteTokens, 0);
   assert.equal(first.newCuts, 1);
   assert.equal(second.replayedCuts, 1);
@@ -164,6 +164,16 @@ it("records the suffix after the first new cut and zero rewrite tokens on replay
   const stats = engine.store.readStats();
   assert.equal(stats.totalRequests, 4);
   assert.equal(stats.modifiedRequests, 3);
+  assert.equal(stats.totalBatches, 2);
+  const cuts = engine.store.readLedger(first.sessionKey, "responses").cuts;
+  assert.deepEqual(stats.byModel, {
+    "gpt-5.4": { batches: 1, savedTokens: cuts[0]!.savedTokens },
+    "another-model": { batches: 1, savedTokens: cuts[1]!.savedTokens },
+  });
+  assert.deepEqual(stats.compression, {
+    batches: 2, originalTokens: cuts.reduce((sum, cut) => sum + cut.originalTokens, 0),
+    savedTokens: cuts.reduce((sum, cut) => sum + cut.savedTokens, 0),
+  });
   assert.equal(stats.totalRewriteTokens, outcomes.reduce((sum, outcome) => sum + outcome.rewriteTokens, 0));
   assert.equal(stats.totalCompactMs, outcomes.reduce((sum, outcome) => sum + outcome.compactMs, 0));
 });

@@ -1,4 +1,5 @@
 /** DSH owns replay through durable surface replacements. Only plan fresh cuts here. */
+import { patchContext } from "../core/patch-context.js";
 import { join } from "node:path";
 import { resolveConfig, type PartialConfigInput } from "../core/config.js";
 import { AdaptiveCosts, expectedInputSavings } from "../core/cost.js";
@@ -17,6 +18,37 @@ interface Message {
   toolCallId?: string;
   isError?: boolean;
 }
+
+/** Search the current surface only. A reused turn has no notice of its own,
+ * so follow direct question/answer pairs back to the original delivery.
+ * A tool step, checkpoint or incomplete exchange ends the chain. */
+function answeredNotice(messages: readonly Message[], refId: string, text: string, exact?: ExactEvidence, alternate?: string) {
+  for (let end = messages.length; end >= 3;) {
+    const reply = messages[end - 1]!, question = messages[end - 2]!, prior = messages[end - 3]!;
+    if (reply.role !== "assistant" || reply.source.kind !== "model" || reply.isError ||
+        reply.content.some(b => b.type !== "text" && b.type !== "reasoning") ||
+        question.role !== "user" || question.source.kind !== "user" || !question.id ||
+        question.content.some(b => b.type !== "text")) return false;
+    const notice = prior.source.kind === "live-compact-recall";
+    if (notice && (prior.role !== "user" || prior.source.questionId !== question.id)) return false;
+    const same = notice && prior.source.refId === refId && prior.content.length === 1 &&
+      prior.content[0]?.type === "text" && (prior.content[0].text === text ||
+        (alternate !== undefined && prior.content[0].text === alternate));
+    // Without a unique answer, keep the existing adjacent-only behavior.
+    if (!exact || same || question.content.some(b => b.text?.includes(exact.key))) {
+      const answer = reply.content.filter(b => b.type === "text").map(b => b.text).join("").trim();
+      if (!exact) return same && !!answer && !/UNKNOWN?/i.test(answer);
+      // A later refusal or mismatch on the same key supersedes older successes,
+      // even if the failing turn itself reused a notice.
+      if (answer !== exact.value.trim()) return false;
+      if (same) return true;
+      if (notice) return false;
+    }
+    end -= notice ? 3 : 2;
+  }
+  return false;
+}
+
 interface Route { provider: string; model: string }
 // Pointer cards end after the ID. Ordinary cards append the covered range.
 const cardRef = /^引用编号: (dsh_[a-z0-9]+_[0-9a-f]{8})(?=（覆盖原消息区间 |$)/m;
@@ -191,7 +223,12 @@ export class DshCompact {
     const autoPrice = cfg.adaptive && cfg.cacheReadRatio === undefined ? state.prices : undefined;
     const ratio = cfg.cacheReadRatio ?? (autoPrice ? autoPrice.cached / autoPrice.input : undefined);
     if (ratio !== undefined && cloud) report.cacheRatio = ratio;
-    const urgent = policy.high || diagnostics.predictive;
+    // A follow-up question can arrive just above 75% long after the last
+    // large tool output. Protect measured cache reuse on repeat batches
+    // until actual or projected pressure requires immediate relief.
+    const protectFollowup = cfg.adaptive && state.highWater && state.pendingTask &&
+      !policy.emergency && this.costs.cachedPrefix(key) > 0;
+    const urgent = diagnostics.predictive || (policy.high && !protectFollowup);
     // Catalog estimates must never prevent recovery at high or projected pressure.
     // Manual price policies retain their own payback and warming behavior.
     if (cloud && totalTokens < diagnostics.window && (!urgent || cfg.cacheReadRatio !== undefined)) {
@@ -230,7 +267,7 @@ export class DshCompact {
     }
     // Verify all backups before exposing even the first replacement to DSH.
     const created = new Set<string>();
-    const prepared = cuts.map(({ start, end, refId, text, saved }) => {
+    const prepared = cuts.map(({ start, end, refId, text, saved, tokens }) => {
       const span = items.slice(start, end + 1);
       const dshTools: ShadowToolRange[] = [];
       const body = formatShadowBackup(span, refId, dshTools);
@@ -248,7 +285,7 @@ export class DshCompact {
       protectedFiles.add(backup.fullPath);
       const selected = nodes.slice(start, end + 1);
       return {
-        refId, text, saved, recallTokens, highWater: policy.high, shadowedSeqs: selected.map(n => n.seq),
+        refId, text, saved, originalTokens: tokens, recallTokens, highWater: policy.high, shadowedSeqs: selected.map(n => n.seq),
         shadowedTokenCount: selected.reduce((sum, n) => sum + n.heuristicTokens, 0),
       };
     });
@@ -266,7 +303,14 @@ export class DshCompact {
     if (!sessionId || !this.config.autoRecall || !task) return;
     const previous = messages.findLast(m => m.role === "user" && m.source.kind === "user");
     const search = taskEvidence(task, previous?.content.filter(b => b.type === "text").map(b => b.text).join("\n"));
-    if (!search) return;
+    function* userText() {
+      for (const m of messages) {
+        if (m.role !== "user" || m.source.kind !== "user") continue;
+        for (const block of m.content) if (block.type === "text" && block.text) yield block.text;
+      }
+    }
+    const context = questionId && patchContext(task, userText());
+    if (!search && !context) return;
     // The same archive can answer several genuine questions. A retry of the
     // same pending message must never append a second durable notice.
     const spent = new Map<string, number>();
@@ -295,31 +339,49 @@ export class DshCompact {
       sum + card.allowance - (spent.get(card.refId) ?? 0), 0);
     const limit = Math.min(QUESTION_BUDGET, remaining, noticeLimit, pooled);
     if (!Number.isSafeInteger(limit) || limit <= 0) return;
+    function redundant(text: string, refId: string, expected?: ExactEvidence, alternate?: string) {
+      return !!questionId && (alternate !== undefined || notices.get(refId)?.includes(text)) &&
+        answeredNotice(messages, refId, text, expected, alternate);
+    }
     let best: { text: string; refId: string; tokens: number; relevance: number } | undefined;
     for (const {refId, text, tools, saved, allowance} of cards) {
       if (!questionId && spent.has(refId)) continue;
       const used = spent.get(refId) ?? 0;
       const budget = Math.max(0, Math.min(limit, allowance - used));
-      // Only executable evidence may draw from other cards. Keep the
-      // per-source savings bound even when the combined pool is large.
-      const implementation = Math.min(limit, Math.floor(saved / 4) - used);
-      if (implementation <= 0) continue;
+      // Charge the reminder to a verified card, but attribute its contents
+      // to the original user message. It is never an exact tool answer.
+      if (context && budget > 0) {
+        if (redundant(context, refId)) return;
+        const tokens = estimate(context, refId);
+        if (Number.isSafeInteger(tokens) && tokens > 0 && tokens <= budget) return { text: context, refId, tokens };
+      }
+      if (!search) continue;
+      // A loan consumes the same pool as function evidence. Charge the
+      // original card so the next step counts the whole loan after replay.
+      const shared = Math.min(limit, Math.floor(saved / 4) - used);
+      if (shared <= 0) continue;
       const measure = (excerpt: string) => {
         const tokens = estimate(excerpt, refId);
-        return Number.isSafeInteger(tokens) && tokens > 0 && tokens <= implementation ? tokens : 0;
+        return Number.isSafeInteger(tokens) && tokens > 0 && tokens <= shared ? tokens : 0;
       };
+      const verified = questionId && exact?.refId === refId ? shared : undefined;
       const note = search(tools, text, saved, budget, refId, measure, spent.has(refId), exact,
-        { implementation, prior: notices.get(refId) ?? [] });
+        { implementation: shared, verified, prior: notices.get(refId) ?? [] });
       if (!note) continue;
       const tokens = measure(note.text);
       if (tokens) {
-        if (note.relevance === undefined) return { ...note, refId, tokens };
+        if (note.relevance === undefined) {
+          if (tokens > budget && (!verified || !note.exact || note.exact !== exact)) continue;
+          const { alternate, ...notice } = note;
+          if (redundant(note.text, refId, note.exact, alternate)) return;
+          return { ...notice, refId, tokens };
+        }
         if (!best || note.relevance > best.relevance) {
           best = { text: note.text, refId, tokens, relevance: note.relevance };
         }
       }
     }
-    return best;
+    return best && !redundant(best.text, best.refId) ? best : undefined;
   }
 
   /** Explicit local lookup is independent of automatic insertion and model output. */

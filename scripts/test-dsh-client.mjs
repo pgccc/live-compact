@@ -12,7 +12,7 @@ test("a local /live-compact command opens the shell overlay without chat", async
   const entry = path => execFileSync("tar", ["-xOf", archive, "package/" + path], { encoding: "utf8" });
   const pkg = JSON.parse(entry("package.json"));
   assert.equal(pkg.dsh.client.platform, "web");
-  let registration, execute, render;
+  let registration, execute, render, dashboard;
   const window = { __ModuleLoader__: { load(value) { registration = value; } } };
   runInNewContext(entry(pkg.exports["./client"].slice(2)), { window });
   assert.equal(registration.id, name);
@@ -30,14 +30,23 @@ test("a local /live-compact command opens the shell overlay without chat", async
       execute = callback;
     },
     slots: {
-      inject(slot, register) { assert.equal(slot, "shell.overlay"); register(); },
+      inject(slot, register) {
+        assert.ok(["settings.section", "shell.overlay"].includes(slot));
+        register();
+      },
       register(options, component) {
+        if (options.name === "settings.section") {
+          assert.equal(options.label, "Live Compact");
+          dashboard = component;
+          return;
+        }
         assert.equal(options.name, "shell.overlay");
         const { hooks, dismiss } = options.inject();
         render = () => component({ useLiveCompactResult: select => select(hooks.liveCompactResult.getSnapshot()), dismiss });
       },
     },
   });
+  assert.equal(typeof dashboard, "function");
   assert.equal(render(), null);
   execute("blank", "compact", { kind: "success" });
   assert.equal(render(), null);

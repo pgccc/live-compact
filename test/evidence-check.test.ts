@@ -18,6 +18,7 @@ test("single verified event preserves verbatim provenance and checks IDs case-se
   assert.ok(exact && exact !== "ambiguous");
   const render = taskEvidence(task)!;
   const note = render(tools, "", 5000, 512, ref, () => 50, false, exact)!;
+  assert.match(note.text, /日志编号（value 字段）/);
   assert.deepEqual(note.exact, exact);
   assert.match(note.text, /"file":"audit.log","event":"BatchFlushTimeout","field":"trace_id","value":"A2-Z"/);
   assert.ok(note.text.endsWith("[tool #7 L2]\n```\n" + line + "\n```"));
@@ -128,4 +129,23 @@ test("verify a scalar setting only from a unique, flat configuration read", () =
   for (const text of ['{"scope":{"maxWorkers":1}}', '{"maxWorkers":2,"maxWorkers":3}', '{"maxWorkers":"secret"}']) {
     assert.equal(exactLookup(q)!([log(text, "cat settings.json")], ref), "ambiguous");
   }
+});
+
+test("format constraints preserve exact-line verification and guidance yields to the original under pressure", () => {
+  const q = "逐字给出 `pendingRows` 赋值定义所在的完整一行，保留注释和标点，不要解释。找不到写 UNKNOWN。";
+  const row = "    pendingRows = 3, // keep";
+  const tools = [log(row, "cat queue.js")];
+  const exact = exactLookup(q)!(tools, ref);
+  assert.ok(exact && exact !== "ambiguous");
+  const render = taskEvidence(q)!;
+  const full = render(tools, "", 6000, 512, ref, () => 100, false, exact);
+  assert.equal(full?.exact, exact);
+  assert.ok(full.text.includes("代码块中的完整原行"));
+  assert.ok(full.text.includes("\n" + row + "\n"));
+  const tight = render(tools, "", 6000, 512, ref,
+    text => text.includes("本轮问题") ? 513 : 100, false, exact);
+  assert.equal(tight?.exact, exact);
+  assert.ok(tight.text.includes("\n" + row + "\n"));
+  assert.doesNotMatch(tight.text, /本轮问题/);
+  assert.equal(exactLookup(q.replace("保留注释和标点", "并输出其他变量")), undefined);
 });

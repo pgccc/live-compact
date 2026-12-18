@@ -26,7 +26,9 @@ import {
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { sha256Hex } from "./tokens.js";
+import { modelLabel, sha256Hex } from "./tokens.js";
+import { addModelCounts, readHistory, readModelCounts, recordStep, validModelName } from "./history.js";
+import { compressionTotals } from "./statistics.js";
 import type { CutRecord, DecisionDiagnostics, GlobalStats, ProtocolKind, SessionLedger, UsageObservation } from "./types.js";
 
 const CUTS_LOG_MAX_BYTES = 1024 * 1024; // 1 MiB cap for cuts.jsonl
@@ -768,12 +770,18 @@ export class ShadowStore {
     };
   }
 
-  readStats(): GlobalStats {
+  readStats(strict = false, now = new Date()): GlobalStats {
     const stats = readJsonRecord(this.statsPath());
+    if (strict && !stats && existsSync(this.statsPath())) throw Error("Unreadable stats.json");
+    const activity = requestActivity(stats?.activity);
     const agents = isRecord(stats?.byAgent) ? Object.entries(stats.byAgent) : [];
     return {
+      history: readHistory(stats?.history, now),
+      byModel: readModelCounts(stats?.byModel),
       lastDecision: normalizeDecision(stats?.lastDecision),
-      activity: requestActivity(stats?.activity),
+      activity,
+      totalBatches: Math.max(activity.compactedRequests, statNumber(stats?.totalBatches)),
+      compression: compressionTotals(stats?.compression),
       totalRequests: statNumber(stats?.totalRequests),
       modifiedRequests: statNumber(stats?.modifiedRequests),
       totalNewCuts: statNumber(stats?.totalNewCuts),
@@ -794,14 +802,20 @@ export class ShadowStore {
   recordRequestStats(evt: {
     decision?: DecisionDiagnostics;
     agent?: string;
+    model?: string;
     modified: boolean;
     newCuts: number;
     replayedCuts: number;
     savedTokens: number;
+    originalTokens?: number;
     rewriteTokens?: number;
     compactMs?: number;
   }): void {
-    const stats = this.readStats();
+    const now = new Date();
+    const stats = this.readStats(false, now);
+    const label = evt.newCuts && typeof evt.model === "string" ? modelLabel(evt.model.trim()) : "";
+    const model = validModelName(label) ? label : undefined;
+    stats.history = recordStep(stats.history, now, evt.newCuts, evt.savedTokens, model);
     const agentKey = evt.agent || "unknown";
     // Only integrations reporting every decision supply an unbiased request
     // count. The AGY tool hook records successful replacements alone.
@@ -811,17 +825,28 @@ export class ShadowStore {
     }
     stats.totalRequests += 1;
     if (evt.modified) stats.modifiedRequests += 1;
+    if (evt.newCuts > 0) {
+      stats.totalBatches++;
+      if (model) addModelCounts(stats.byModel, model, { batches: 1, savedTokens: evt.savedTokens });
+      const { originalTokens, savedTokens } = evt;
+      if (originalTokens !== undefined && Number.isSafeInteger(originalTokens) && originalTokens > 0 &&
+          Number.isSafeInteger(savedTokens) && savedTokens >= 0 && savedTokens <= originalTokens) {
+        stats.compression.batches++;
+        stats.compression.originalTokens += originalTokens;
+        stats.compression.savedTokens += savedTokens;
+      }
+    }
     stats.totalNewCuts += evt.newCuts;
     stats.totalReplayedCuts += evt.replayedCuts;
-    stats.totalSavedTokens += evt.savedTokens;
+    if (evt.newCuts > 0) stats.totalSavedTokens += evt.savedTokens;
     stats.totalRewriteTokens += evt.rewriteTokens ?? 0;
     stats.totalCompactMs += evt.compactMs ?? 0;
 
     const bucket = getAgentStats(stats, agentKey);
     bucket.requests += 1;
     bucket.cuts += evt.newCuts;
-    bucket.savedTokens += evt.savedTokens;
-    stats.updatedAt = new Date().toISOString();
+    if (evt.newCuts > 0) bucket.savedTokens += evt.savedTokens;
+    stats.updatedAt = now.toISOString();
 
     atomicWritePrivateFile(this.statsPath(), JSON.stringify(stats, null, 2));
   }
