@@ -56,7 +56,12 @@ export class AdaptiveCosts {
       const available = Math.min(input, previous.lastInput);
       reuse = 0.75 * reuse + 0.25 * Math.min(1, cached / available);
     }
-    const output = Math.min(4096, Math.max(0, usage.outputTokens ?? 0));
+    // A NaN output count would poison the EMA and make every later forecast
+    // (and cache-cost comparison against it) NaN.
+    const observedOutput = usage.outputTokens ?? 0;
+    const output = Number.isFinite(observedOutput)
+      ? Math.min(4096, Math.max(0, observedOutput))
+      : 0;
     this.sessions.delete(key);
     if (this.sessions.size >= 256) this.sessions.delete(this.sessions.keys().next().value!);
     this.sessions.set(key, {
