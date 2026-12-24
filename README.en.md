@@ -1,27 +1,46 @@
 # Live Compact
 
-[简体中文](README.md) | English · [Release notes](https://github.com/pgccc/live-compact/releases/latest) · [Configuration and internals](docs/ADVANCED.en.md)
+[简体中文](README.md) | English · [Configuration and internals](docs/ADVANCED.en.md) · [Release history](https://github.com/pgccc/live-compact/releases)
 
-File reads, search results and build logs fill up the context window in long conversations. Live Compact replaces selected older tool results with excerpts, keeps recent steps visible and saves the original text locally for recall.
+Live Compact turns older file reads, search results and build logs into excerpts while keeping recent actions in view. When a follow-up needs an exact detail, you can retrieve the original text from a local backup.
 
-Use a local proxy or a native integration with Codex, Claude Code, Antigravity, Magpie or DeepSeek Harness (DSH). Inspired by [dsh-live-compact](https://github.com/Tranquillitatis-Lab/dsh-live-compact).
+Live Compact works with Codex, Claude Code, Antigravity, Magpie and DeepSeek Harness (DSH) through a local proxy or a native integration.
 
-[Install DSH](#install-the-dsh-plugin) · [Set up Codex](#set-up-codex) · [Try one session](#try-one-session)
+[Install the DSH plugin](#install-the-dsh-plugin) · [Set up Codex](#set-up-codex) · [Try one session](#try-one-session) · [View statistics](#view-compression-statistics)
 
-Automatic mode is the default. Choose a strategy and [set prices per model](docs/PRICING.md).
+## What’s new in [Live Compact 1.2.0](https://www.npmjs.com/package/live-compact/v/1.2.0) and [DSH plugin 0.4.0](https://www.npmjs.com/package/dsh-live-compact-pro/v/0.4.0)
+
+- **Choose a strategy for your workload.** Start with automatic mode or select conservative, balanced or economy. [Set prices per model](docs/PRICING.md) to see cost estimates separately from reported charges.
+- **Give the cache time to recover.** After a sharp drop in cache hits, conservative mode delays lossy rewrites so follow-up questions can still use the original text. Waiting can increase input costs. Batches of repeated logs can skip the wait when folding is lossless and expected to pay for itself.
+- **Reserve capacity for complex tasks.** Set an output ceiling for event sequences, nested snapshots and rollback simulations. When the host reserves a verification step, the plugin can remind the model to build after edits. These [budget and recovery options](docs/ADVANCED.en.md#rollback-budgets-and-empty-responses) are off by default.
+
+## 3,200 live regression turns
+
+**DeepSeek-V4.1-Flash passed 3,161 of 3,200 turns (98.78%) under strict scoring.** We tested four strategies on two projects, pricing and queueing. Each combination ran twice before and twice after tuning. The model chose its own tools throughout 32 independent sessions of 100 scored turns each.
+
+| Strategy | Pricing | Queueing | Strict passes | Pass rate |
+| --- | ---: | ---: | ---: | ---: |
+| Automatic | 396/400 | 395/400 | 791/800 | 98.88% |
+| Conservative | 389/400 | 393/400 | 782/800 | 97.75% |
+| Balanced | 399/400 | 395/400 | 794/800 | 99.25% |
+| Economy | 396/400 | 398/400 | 794/800 | 99.25% |
+
+A strict pass requires the correct value, JSON fields and ticket ID, the required read or build evidence, and no rejected tool request at delivery. Of 160 engineering tasks, **159 passed independent acceptance checks and 158 also met the delivery requirements**. Strict scores were 154/160 for dynamic bindings, 126/128 for cross-module rollbacks, 64/64 for closures and interleaved snapshots, and 115/128 for event sequences.
+
+The [full report and request-level data](https://github.com/pgccc/live-compact/blob/main/docs/SIMULATION_100.md) include failures and a separate cache-wait comparison. Two follow-up replays stopped early after scoring. All 3,200 main turns are included.
 
 ## View compression statistics
 
-Use `live-compact status --period 7d` to see estimated net input changes after recall. Proxy replay savings count separately from new cards. Reported charges and catalog estimates have separate subtotals. See [net input and costs](docs/ADVANCED.en.md#net-input-and-costs).
+The screenshots show **DSH plugin 0.4.0** and **CLI 1.2.0** with the same **simulated data**. Over seven days, new excerpts saved about 1.47M tokens. After allowing for 43.55K tokens of extra recall, the estimated net reduction was 1.43M tokens.
 
-Both screenshots use the same **simulated data** to show the DSH 0.3.0 plugin and the 1.1.4 CLI.
+The proxy also accounts for replayed excerpts. To assess the effect on cost, see the [matched task comparison](docs/TASK_AB.md) and [how costs are measured](docs/ADVANCED.en.md#net-input-and-costs).
 
 ### DSH plugin
 
 Open **Settings → Live Compact** on Desktop or Web. Switch between estimated tokens saved and batch counts for today, the last 7 days or the last 30 days. The table below the chart breaks down both metrics by model.
 
 <p align="center">
-  <a href="docs/images/dsh-statistics.png"><img src="docs/images/dsh-statistics.png" width="480" alt="DSH dashboard showing a seven-day savings chart and a per-model breakdown with simulated data"></a>
+  <a href="docs/images/dsh-statistics.png"><img src="docs/images/dsh-statistics.png" width="540" alt="DSH plugin 0.4.0 dashboard showing seven-day trends, net input reduction and per-model totals with simulated data"></a>
 </p>
 
 ### Command line
@@ -33,7 +52,7 @@ npx --yes live-compact@latest status --period 7d
 Omit `--period` for an overview or choose `today`, `7d` or `30d` for details. Add `--json` for unrounded values. The CLI reports available DSH and default storage statistics separately, followed by proxy service health.
 
 <p align="center">
-  <a href="docs/images/cli-status.png"><img src="docs/images/cli-status.png" width="760" alt="CLI compression and trigger rates, daily savings and seven-day totals by model with simulated data"></a>
+  <a href="docs/images/cli-status.png"><img src="docs/images/cli-status.png" width="760" alt="CLI 1.2.0 showing seven-day net input reduction, recall overhead and estimated spend with simulated data"></a>
 </p>
 
 **Compression rate** is the share of replaced tokens saved after accounting for excerpts. **Trigger rate** is the share of tracked steps with new compaction. Several cards in one step count as one batch. Actual costs depend on cache hits, model pricing and recall overhead.
@@ -156,3 +175,5 @@ live-compact stats
 [Model pricing and strategies](docs/PRICING.md) · [Task evaluation](docs/TASK_AB.md) · [Paired regression](docs/PAIRED_AB.md)
 
 Run `npm run bench -- 1` to test excerpts offline without a model or API key. Live evaluations incur charges. Check logs for private routes, paths and tool output before sharing.
+
+Inspired by [dsh-live-compact](https://github.com/Tranquillitatis-Lab/dsh-live-compact).
