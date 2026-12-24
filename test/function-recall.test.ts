@@ -159,3 +159,77 @@ test("Responses inserts structured evidence before its own question without chan
   assert.equal(next[1]?.before, 4);
   assert.match(next[1]!.text, /候选声明名 `retryRequest`/);
 });
+
+test("follow-ups keep the previous user's file when a newer tool read contains the same symbol", () => {
+  const history = ["a", "b"].map((name, i) => ({
+    text: `function retryRequest() { return ${i}; }`, command: "src/" + name + ".ts", wireIndex: i,
+  }));
+  const prior = "查看 src/a.ts 中的 `retryRequest`";
+  const lookup = taskEvidence("这个函数返回什么？", prior)!;
+  const note = lookup(history, "", 4000)!;
+  assert.match(note.text, /return 0/);
+  assert.doesNotMatch(note.text, /return 1/);
+  assert.equal(lookup(history.slice(1), "", 4000), undefined);
+  assert.equal(taskEvidence("这个函数返回什么？", "查看 src/b.ts 和 " + prior), undefined);
+  assert.equal(taskEvidence("这个函数返回什么？", "看 `retryRequest`")!(history, "", 4000), undefined);
+  assert.match(taskEvidence("src/b.ts 里这个函数返回什么？", prior)!(history, "", 4000)!.text, /return 1/);
+});
+
+test("a variable follow-up uses one user anchor and never inherits assistant-supplied values", () => {
+  const input = [
+    {role:"user", content:"查看 src/a.ts 的 `jobLimit`"},
+    {type:"function_call",call_id:"t",name:"read",arguments:'{"path":"src/a.ts"}'},
+    {type:"function_call_output",call_id:"t",output:"const jobLimit = 961;"},
+    {role:"assistant",content:"const jobLimit = 999;"},
+    {role:"user",content:"这个变量的赋值原行呢？"},
+  ];
+  const cuts = [{start:1,end:2,saved:4000,cardText:"omitted",refId:"ref"}];
+  const notes = autoRecall(responsesAdapter.parse({input}).items,cuts);
+  assert.equal(notes.length,1);
+  assert.match(notes[0]!.text,/961/);
+  assert.doesNotMatch(notes[0]!.text,/999/);
+  assert.equal(taskEvidence("这个变量的赋值原行呢？","查看 `firstLimit` 和 `jobLimit`"), undefined);
+  assert.equal(taskEvidence("这个变量的赋值原行呢？","换个话题"), undefined);
+});
+
+test("verified file scope and read sequence disambiguate same-name implementations",async()=>{
+  const {functionHistory}=await import("../src/core/function-history.js");
+  const make=(path:string,seq:number,value:number)=>({
+    refId:"card"+seq,tools:[{wireIndex:seq,command:path,text:
+      "<path>"+path+"</path>\n<type>file</type>\n<content>\n1: function retryRequest(n) {\n2:   return n * "+value+";\n3: }\n\n(End of file - total 3 lines)\n</content>"}]});
+  const cards=[make("src/a.ts",20,4),make("src/b.ts",15,9),make("src/a.ts",2,3)];
+  const ask=(q:string)=>functionHistory(q,cards);
+  assert.match(ask("最早的 src/a.ts 中 retryRequest 输入 1 返回什么？")!.text,/return n \* 3;/);
+  assert.match(ask("最新 src/a.ts 中 retryRequest 输入 1 返回什么？")!.text,/return n \* 4;/);
+  assert.match(ask("src/b.ts 中 retryRequest 返回什么？")!.text,/return n \* 9;/);
+  assert.equal(ask("retryRequest 输入 1 返回什么？"),null);
+  assert.equal(ask("a.ts 的 retryRequest 函数是什么？"),null);
+  assert.equal(ask("第2版 a.ts 的 retryRequest 函数是什么？"),null);
+  assert.equal(functionHistory("最早 a.ts 的 retryRequest 函数？",cards,true),null);
+  const invalid=make("src/a.ts",5,3);
+  invalid.tools[0]!.text=invalid.tools[0]!.text.replace("2: ","7: ");
+  assert.equal(functionHistory("a.ts 中 retryRequest 返回什么？",[invalid]),null);
+});
+
+test("an explicit scalar input is bound to the chosen definition without copying arbitrary task fragments",async()=>{
+  const {functionHistory}=await import("../src/core/function-history.js");
+  const cards=[{refId:"one",tools:[{wireIndex:1,command:"cat src/fee.ts",text:"function computeFee(n) { return n * 7; }"}]}];
+  const ask=(task:string)=>functionHistory("最近读取的 fee.ts 中 computeFee 函数"+task,cards)!.text;
+  assert.match(ask("输入 -3 时返回什么？"),/computeFee\(-3\)/);
+  assert.doesNotMatch(ask("输入 1 和 2 时返回什么？"),/本轮核对调用/);
+  assert.doesNotMatch(ask("输入 1.5 时返回什么？"),/本轮核对调用/);
+  assert.doesNotMatch(ask("输入 SECRET 时返回什么？"),/SECRET/);
+});
+
+test("a conflicting read index or mixed chronology cannot select a unique implementation",async()=>{
+  const {functionHistory}=await import("../src/core/function-history.js");
+  const snapshot=(version:number,wireIndex:number)=>({refId:String(version),tools:[{
+    wireIndex,command:"cat src/value.ts",text:"function getValue(n) { return n + "+version+"; }",
+  }]});
+  const ask="最近读取的 src/value.ts 中 getValue 函数输入 2 时返回什么？";
+  assert.equal(functionHistory(ask,[snapshot(1,4),snapshot(2,4)]),null);
+  const cards=[snapshot(1,4),snapshot(2,5)];
+  assert.equal(functionHistory("对比最早和"+ask,cards),null);
+  assert.equal(functionHistory("最新 src/value.ts 和 lib/value.ts 的 getValue 函数返回什么？",cards),null);
+  assert.equal(functionHistory(ask,cards)?.refId,"2");
+});

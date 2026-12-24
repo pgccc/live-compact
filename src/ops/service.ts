@@ -550,6 +550,7 @@ export async function getServiceStatus(
   healthy: boolean;
   healthUrl: string;
   proxyConfigExists: boolean;
+  statsWriter?: {pending: number; dropped: number};
 }> {
   let cfgHost = "127.0.0.1";
   let cfgPort = port ?? 3426;
@@ -578,11 +579,17 @@ export async function getServiceStatus(
   const installed = Boolean(servicePath && existsSync(servicePath));
   const healthUrl = `http://${cfgHost}:${cfgPort}/_live_compact/health`;
   let healthy = false;
+  let statsWriter: {pending: number; dropped: number} | undefined;
   try {
     const resp = await fetch(healthUrl, { signal: AbortSignal.timeout(500) });
     if (resp.ok) {
-      const body = (await resp.json()) as { ok?: unknown; service?: unknown };
+      const body = (await resp.json()) as { ok?: unknown; service?: unknown; statsWriter?: typeof statsWriter };
       healthy = body?.ok === true && body?.service === "live-compact-proxy";
+      const writer = body?.statsWriter;
+      if (healthy && writer && Number.isSafeInteger(writer.pending) && writer.pending >= 0 &&
+          Number.isSafeInteger(writer.dropped) && writer.dropped >= 0) {
+        statsWriter = { pending: writer.pending, dropped: writer.dropped };
+      }
     }
   } catch {}
 
@@ -593,5 +600,6 @@ export async function getServiceStatus(
     healthy,
     healthUrl,
     proxyConfigExists,
+    ...(statsWriter && { statsWriter }),
   };
 }

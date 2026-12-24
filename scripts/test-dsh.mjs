@@ -15,7 +15,7 @@ const { server: market, url, pkg } = await serveMarket();
 const home = await mkdtemp(join(tmpdir(), "live-compact-dsh-"));
 const dshHome = join(home, ".dsh");
 const requests = [];
-let readLimit = 7;
+let readLimit = 7, readStatus = false;
 let textReply = "TEST_OK";
 let ref, recalled = false, resumed = false, readAfterResume = false;
 
@@ -45,6 +45,11 @@ const server = createServer(async (req, res) => {
   const messages = JSON.stringify(body.messages);
   const match = messages.match(/引用编号: (dsh_[a-z0-9]+_[a-f0-9]+)/);
   console.log("request", requests.length, "bytes", raw.length, "card", match?.[1] ?? "-", "tail", messages.slice(-90));
+  if (readStatus) {
+    const name=typeof readStatus==="string"?readStatus:"health.log";
+    readStatus=false;
+    return reply(res, "read", {file_path:join(home,name)});
+  }
   if (readAfterResume) {
     readAfterResume = false;
     return reply(res, "read", { file_path: join(home, "sample4.txt") });
@@ -135,7 +140,8 @@ try {
   readLimit = 12;
   const normal = JSON.parse(await readFile(patch, "utf8"));
   const largeWindow = join(home, "large-window.json");
-  await writeFile(largeWindow, JSON.stringify([...normal, {id: pkg.name, config: {contextWindow: 1000000}}]));
+  await writeFile(largeWindow, JSON.stringify([...normal, {id: pkg.name, config: {contextWindow: 1000000, strategy: "conservative",
+    modelPrices: {"fixture/first":{input:1,cached:0,output:4},"fixture/second":{input:2,cached:0.2,output:6}}}}]));
   await cli("headless", "--patch", largeWindow, "Read local files with the large window.");
   assert.equal(requests.length, 13);
   assert.ok(!ref, "large window compacted at low pressure");
@@ -419,6 +425,67 @@ try {
   assert.deepEqual(expired.direct, directRun.direct);
   textReply = "TEST_OK";
   console.log("verified recall, post-answer check and redacted recovery hint OK");
+
+  // Fold a real new result without moving anything earlier or inventing a
+  // user message. The same tool/result pair must survive a headless reload.
+  const statusPatch=join(home,"status.json");
+  await writeFile(statusPatch,JSON.stringify([{id:pkg.name,config:{contextWindow:200000}}]));
+  const lines=Array(400).fill("INFO worker=5 status=ok");
+  lines[151]="INFO worker=5 checkpoint=ID0047";
+  await writeFile(join(home,"health.log"),lines.join("\n"));
+  requests.length=0;
+  readStatus=true;
+  await cli("headless","--patch",statusPatch,"--session-id",ordinaryId,"Inspect health.log for the checkpoint.");
+  assert.equal(requests.length,2);
+  const initial=requests[0].messages, folded=requests[1].messages;
+  assert.deepEqual(folded.slice(0,initial.length),initial);
+  const call=folded.at(-2).content.find(b=>b.type==="tool_use");
+  const result=folded.at(-1).content.find(b=>b.type==="tool_result");
+  assert.ok(call&&result&&result.tool_use_id===call.id);
+  assert.match(JSON.stringify(result),/L152 INFO worker=5 checkpoint=ID0047/);
+  assert.match(JSON.stringify(result),/L153–400 INFO worker=5 status=ok/);
+  const statusStats=JSON.parse(await readFile(join(dshHome,pkg.name,"stats.json")));
+  assert.equal(statusStats.lastDecision.freshLog,true);
+  await cli("headless","--patch",statusPatch,"--session-id",ordinaryId,"Continue the review.");
+  assert.equal(requests.length,3);
+  assert.deepEqual(requests[2].messages.slice(0,folded.length),folded);
+  assert.equal(JSON.parse(await readFile(join(dshHome,pkg.name,"stats.json"))).totalNewCuts,statusStats.totalNewCuts);
+  // A later request for the raw file must see the unabridged text even
+  // though an earlier read of the same path has already been folded.
+  requests.length=0;
+  readStatus=true;
+  await cli("headless","--patch",statusPatch,"--session-id",ordinaryId,"Read health.log verbatim, every line.");
+  assert.equal(requests.length,2);
+  const rawResult=requests[1].messages.at(-1).content.find(b=>b.type==="tool_result");
+  assert.ok(rawResult);
+  assert.match(JSON.stringify(rawResult),/399: INFO worker=5 status=ok/);
+  assert.doesNotMatch(JSON.stringify(rawResult),/live-compact:status-runs/);
+  assert.equal(JSON.parse(await readFile(join(dshHome,pkg.name,"stats.json"))).totalNewCuts,statusStats.totalNewCuts);
+  for(const [kind,filename,line,exception] of [
+    ["log","trace.log",i=>"INFO service=storage worker="+i+" attempts="+(i%3)+" dispatch completed normally","WARN delay outside threshold KEY685"],
+    ["source","settings.ts",i=>"export const option"+i+" = { min: "+i+", max: "+(i+3)+", active: true } as const;","export function lookupKey() { return 685; }"],
+    ["compiler","errors.log",i=>"lib/shared/generated/model.ts("+(i+1)+",18): error TS2322: Type 'number' is not assignable to type 'string'.","core.ts(5,8): error TS2304: Cannot find name 'lookupKey'."]
+  ]){
+    const content=Array.from({length:170},(_,i)=>i===90?exception:line(i));
+    await writeFile(join(home,filename),content.join("\n"));
+    requests.length=0;
+    readStatus=filename;
+    await cli("headless","--patch",statusPatch,"--session-id",ordinaryId,"Inspect "+filename+" for lookupKey or KEY685.");
+    assert.equal(requests.length,2);
+    const [a,b]=requests.map(r=>r.messages);
+    assert.deepEqual(b.slice(0,a.length),a);
+    const invoke=b.at(-2).content.find(c=>c.type==="tool_use");
+    const response=b.at(-1).content.find(c=>c.type==="tool_result");
+    assert.equal(response.tool_use_id,invoke.id);
+    assert.ok(JSON.stringify(response).includes(exception));
+    const metrics=JSON.parse(await readFile(join(dshHome,pkg.name,"stats.json"))).lastDecision;
+    assert.equal(metrics.encoding,kind);
+    assert.ok(metrics.encodedRows>=32);
+    await cli("headless","--patch",statusPatch,"--session-id",ordinaryId,"Continue.");
+    assert.deepEqual(requests.at(-1).messages.slice(0,b.length),b);
+  }
+  console.log("structured log, source and compiler input pairs survived resume");
+  console.log("fresh status result, unchanged prefix, paired resume and verbatim fallback OK");
 
   await cli("plugin", "--profile", "headless", "remove", pkg.name);
   assert.ok(!(await cli("headless", "--dump-config")).includes("name: " + pkg.name));

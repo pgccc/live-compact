@@ -21,18 +21,13 @@ const concepts: [RegExp, string][] = [
   [/边界|限制|截断|\b(?:clamp|limit)\b/i, "clamp bound limit truncate"],
 ];
 
-export function functionQuery(text: string, keys: string[], previous: string) {
+export function functionQuery(text: string, keys: string[]) {
   if (/原行|逐字|完整一行|原样|所在[的哪]?行|\b(?:verbatim|exact line|line number)\b/i.test(text)) return;
   if (!/函数|方法|实现|调用链|根因|定位|为什么|为何|返回|\b(?:function|method|implementation|why|returns?|diagnose|how does)\b/i.test(text)) return;
   const names = keys.filter(key => /^[a-zA-Z_$]/.test(key));
   const hints = concepts.filter(([pattern]) => pattern.test(text)).map(([,words]) => words.split(" "));
   // Calls in example input (e.g. a template expression) are weak hints.
   if (hints.length < 2) for (const match of text.matchAll(/\b([a-zA-Z_$][\w$]{1,79})\s*\(/g)) names.push(match[1]!);
-  if (!names.length && hints.length < 2 && /(?:这|该|上面|刚才|上述|之前)(?:个|一|的)?(?:函数|方法)|\b(?:this|that|previous) (?:function|method)\b/i.test(text)) {
-    const prior = previous.slice(0, 4096);
-    const refs = new Set([...prior.matchAll(/`([a-zA-Z_$][\w$]{1,79})`|\b([a-zA-Z_$][\w$]{1,79})\s*\(|\b([a-z]+[A-Z][\w$]*)/g)].map(m => m[1] ?? m[2] ?? m[3]!));
-    if (refs.size === 1) names.push(...refs);
-  }
   if (!names.length && hints.length < 2) return;
   return { names: new Set(names), hints };
 }

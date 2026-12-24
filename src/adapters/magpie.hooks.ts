@@ -12,6 +12,8 @@
  * - Reports diagnostics via `ctx.report(code, bytes)` without leaking private text.
  */
 
+import { resolvePrice } from "../core/model-prices.js";
+import { responseCharge, parseCatalog } from "../proxy/prices.js";
 import type { PartialConfigInput } from "../core/config.js";
 import { LiveCompactEngine } from "../core/engine.js";
 import type { ProtocolKind } from "../core/types.js";
@@ -20,6 +22,7 @@ export interface MagpieHookContext {
   protocol?: string;
   contextWindow?: number;
   model?: string;
+  pricing?: unknown;
   stream?: boolean;
   path?: string;
   agent?: string;
@@ -58,6 +61,11 @@ function resolveProtocol(ctx: MagpieHookContext): ProtocolKind | null {
   return null;
 }
 
+function hostPrice(model: string, ctx: MagpieHookContext, engine: LiveCompactEngine) {
+  const upstream = parseCatalog({data:[{id:model, pricing:ctx.pricing}]}).get(model);
+  return resolvePrice(model, engine.config.modelPrices, upstream);
+}
+
 export async function onRequest(
   body: Record<string, unknown>,
   ctx: MagpieHookContext,
@@ -76,12 +84,14 @@ export async function onRequest(
   try {
     const engine = getEngine(ctx.options);
     const agent = ctx.caller?.agent || ctx.agent || "magpie";
+    const model = ctx.model || (typeof body.model === "string" ? body.model : undefined);
     const outcome = engine.processRequest(body, {
       protocol,
       contextWindow: ctx.contextWindow,
       sessionHint: ctx.session || undefined,
       agent,
-      model: ctx.model || (typeof body.model === "string" ? body.model : undefined),
+      model,
+      prices: model ? hostPrice(model, ctx, engine) ?? undefined : undefined,
       cwd: ctx.cwd,
     });
 
@@ -112,6 +122,7 @@ export async function onResponse(
       sessionKey: ctx.session ? `${protocol}:${ctx.session}` : undefined,
       agent: ctx.caller?.agent || ctx.agent || "magpie",
       model: ctx.model,
+      ...responseCharge(reply, ctx.model, ctx.model ? hostPrice(ctx.model, ctx, engine) : undefined),
     });
   } catch {
     // Best-effort stats observation only

@@ -1,3 +1,6 @@
+import type { ToolRound } from "./plan.js";
+import { statusRuns, statusCard } from "./status-runs.js";
+import { taskState, isRead } from "./task-state.js";
 import { buildCard, finishedToolRounds, isBalanced, isToolFailure, lastCheckpointIndex } from "./plan.js";
 import { generateRefId } from "./shadow.js";
 import type { CanonicalItem, CutSpan, LiveCompactConfig } from "./types.js";
@@ -20,6 +23,12 @@ export interface Pressure {
 
 /** Per-request counters only. No tool text, identifiers or task content. */
 export interface ScheduleDiagnostics {
+  strategy?: LiveCompactConfig["strategy"];
+  activeEdits?: number;
+  unresolvedChecks?: number;
+  resolvedChecks?: number;
+  fileConstraints?: number;
+  readsAfterCut?: number;
   total: number;
   window: number;
   growth: number;
@@ -73,7 +82,7 @@ export function schedule(cfg: LiveCompactConfig, total: number, capacity?: numbe
                          { policy?: Pressure; diagnostics: ScheduleDiagnostics } {
   const window = windowSize(cfg, capacity);
   const diagnostics: ScheduleDiagnostics = {
-    total, window, growth: 0, projected: total, predictive: false,
+    strategy: cfg.strategy, total, window, growth: 0, projected: total, predictive: false,
     cooldownRemaining: Math.max(0, cfg.cooldownSteps - Math.max(0, elapsed)),
   };
   const routineWindow = routineSize(window, !!meter?.modelWindow);
@@ -161,6 +170,7 @@ function requiredContext(it: CanonicalItem): string | undefined {
 }
 
 export interface PlannedCut extends CutSpan {
+  exactLog?: boolean;
   refId: string;
   text: string;
   cardTokens: number;
@@ -171,7 +181,8 @@ export interface PlannedCut extends CutSpan {
  * Price the actual cards before writing backups. A group with too little net gain waits. */
 export function planBatch(items: CanonicalItem[], cfg: LiveCompactConfig, policy: Pressure,
                           estimate: (text: string) => number, prefix: "dsh" | "cut",
-                          localRecallOnly = false, pendingTask?: string, diagnostics?: ScheduleDiagnostics): PlannedCut[] {
+                          localRecallOnly = false, pendingTask?: string, diagnostics?: ScheduleDiagnostics,
+                          rereads?: ReadonlySet<CanonicalItem>, preserveUntil = 0, eligible?: ToolRound[]): PlannedCut[] {
   const floor = lastCheckpointIndex(items);
   const rounds = finishedToolRounds(items).filter(r => r.start > floor);
   if (diagnostics) {
@@ -183,9 +194,18 @@ export function planBatch(items: CanonicalItem[], cfg: LiveCompactConfig, policy
     if (diagnostics) diagnostics.reason = rounds.length ? "recent-rounds" : "no-complete-rounds";
     return [];
   }
+  const state = taskState(items, pendingTask);
+  if (diagnostics) Object.assign(diagnostics, {
+    strategy: cfg.strategy, activeEdits: state.edited, unresolvedChecks: state.unresolved,
+    resolvedChecks: state.resolved.size, fileConstraints: state.constraints,
+  });
+  const careful = cfg.strategy === "conservative" || (cfg.strategy === "auto" && state.unresolved > 0);
   const boundary = pendingTask ? items.length : items.findLastIndex(it => it.isGenuineUserBoundary);
   const taskText = pendingTask || items[boundary]?.text;
   const recent = items.slice(rounds.at(-policy.keep)!.start);
+  // A duplicate can only be released when the same visible assistant
+  // text survives in the pinned tail, never just another candidate span.
+  const pinnedText=new Set(recent.filter(it=>it.role==="assistant"&&it.text.trim()).map(it=>it.text));
   const active = new Set(recent.flatMap(it => it.toolCalls.map(c => c.command).filter(Boolean)));
   const seen = new Set<string>();
   const duplicates = new Set<CanonicalItem>();
@@ -200,15 +220,18 @@ export function planBatch(items: CanonicalItem[], cfg: LiveCompactConfig, policy
   // Once a newer checkpoint lands, earlier rounds cannot be revisited. Drain
   // a backlog in order and merge adjacent eligible rounds across noise classes.
   const oldestFirst = policy.high || policy.target >= cfg.chunkMax;
-  const groups: Array<CutSpan & { priority: number; required: string }> = [];
+  const groups: Array<CutSpan & { priority: number; required: string; logs?:string[] }> = [];
   let excluded = "protected-evidence";
   nextRound: for (const round of rounds.slice(0, -policy.keep)) {
     const { start, end, tokens } = round;
-    if (!isBalanced(items, start, end)) continue;
+    if (start < preserveUntil || !isBalanced(items, start, end)) continue;
     const span = items.slice(start, end + 1);
-    if (span.some(it => it.isCheckpoint || it.hasAttachment ||
+    if (span.some(it => it.isCheckpoint || it.hasAttachment || it.foldedLog ||
       (it.role !== "tool" && it.role !== "assistant") ||
       it.toolCalls.some(c => criticalTool.test(c.name) || mutation.test(c.command)))) continue;
+    // Keep visible explanations and progress in their original position.
+    // Never extract hidden reasoning into a card.
+    if(prefix==="dsh" && span.some(it=>it.role==="assistant"&&it.text.trim()&&!pinnedText.has(it.text)))continue;
     const tools = span.filter(it => it.role === "tool");
     if (!tools.length) continue;
     let required = "";
@@ -217,15 +240,22 @@ export function planBatch(items: CanonicalItem[], cfg: LiveCompactConfig, policy
       if (excerpt === undefined || required.length + excerpt.length > DIAGNOSTIC_BUDGET) continue nextRound;
       required += excerpt;
     }
+    const records=prefix==="dsh"&&!required?tools.map(statusRuns):[];
+    const logs=records.length&&records.every((s):s is string=>!!s)?records:undefined;
     const duplicate = tools.every(it => duplicates.has(it));
-    const noisy = duplicate || tools.every(it => lowValue.test(it.toolName ?? "") ||
+    const noisy = !!logs || duplicate || tools.every(it => lowValue.test(it.toolName ?? "") ||
       searchCommand.test(it.command ?? "") || (!read.test(it.toolName ?? "") && passed.test(it.text)));
     if (tools.some(it => {
       const cmd = it.command;
       if (!cmd || duplicates.has(it)) return false;
-      const file = cmd.split("/").at(-1);
-      return active.has(cmd) || (file && read.test(it.toolName ?? "") && taskText?.includes(file));
+      return active.has(cmd);
     })) continue;
+    // All modes retain active evidence. During a failed check, auto also
+    // protects unique source reads. Successful verification can release that
+    // additional protection, never the original failure or a mutation.
+    if (tools.some(it => state.activeRead(it) || rereads?.has(it))) continue;
+    if (careful && !duplicate && !logs && tools.some(isRead)) continue;
+    if (cfg.strategy === "conservative" && !noisy && !policy.emergency) continue;
     const oversized = tools.some(it => it.tokens > cfg.pointerTokens);
     if (diagnostics) diagnostics.protectedTokens! -= tokens;
     if (policy.largeOnly && !(oversized && noisy)) {
@@ -236,19 +266,27 @@ export function planBatch(items: CanonicalItem[], cfg: LiveCompactConfig, policy
       excluded = "chunk-limit";
       continue;
     }
+    eligible?.push(round);
     if (diagnostics) diagnostics.eligibleTokens! += tokens;
     // Prefer completed tasks, exact duplicate reads, then stale listings and successful logs.
-    const priority = oldestFirst ? 0 : (end < boundary ? 0 : 3) + (duplicate ? 0 : noisy ? 1 : 2);
+    const verified = tools.every(it => state.verificationLogs.has(it));
+    const finished = tools.some(it => state.resolved.has(it));
+    let priority = (end < boundary ? 0 : 3) + (duplicate ? 0 : noisy ? 1 : 2);
+    if (cfg.strategy === "economy") priority = duplicate ? 0 : noisy || verified ? 1 : 2;
+    if (cfg.strategy === "auto" && finished && verified) priority = 0;
+    if (oldestFirst) priority = 0;
     const last = groups.at(-1);
-    if (last && last.end + 1 === start && last.tokens + tokens <= cfg.chunkMax &&
+    if (last && !!last.logs===!!logs && (!logs||statusCard("",[...last.logs!,...logs]).length<=5800) &&
+        last.end + 1 === start && last.tokens + tokens <= cfg.chunkMax &&
         !oversized && !last.pointerOnly && last.priority === priority &&
         last.required.length + required.length <= DIAGNOSTIC_BUDGET) {
       last.end = end;
       last.tokens += tokens;
       last.gain += tokens;
       last.required += required;
+      if(logs)last.logs!.push(...logs);
     } else {
-      groups.push({start, end, tokens, gain: tokens, priority, required, pointerOnly: oversized && noisy && !required});
+      groups.push({start, end, tokens, gain: tokens, priority, required, logs, pointerOnly: oversized && noisy && !required});
     }
   }
   const planned: PlannedCut[] = [];
@@ -267,10 +305,10 @@ export function planBatch(items: CanonicalItem[], cfg: LiveCompactConfig, policy
       if (group.tokens <= replace.saved) continue;
     }
     const refId = generateRefId(prefix);
-    const card = buildCard(items.slice(group.start, group.end + 1), {
+    const card = group.logs ? {ok:true,text:statusCard(refId,group.logs)} : buildCard(items.slice(group.start, group.end + 1), {
       refId, taskText, localRecallOnly, pointerOnly: group.pointerOnly, requiredEvidence: group.required,
     });
-    if (!card.ok || !card.text) continue;
+    if (!card.ok || !card.text || (group.logs && card.text.length>6000)) continue;
     const cardTokens = estimate(card.text);
     const gain = group.tokens - cardTokens;
     if (gain < cfg.chunkMin) continue;
@@ -281,7 +319,8 @@ export function planBatch(items: CanonicalItem[], cfg: LiveCompactConfig, policy
       planned.splice(planned.indexOf(replace), 1);
     }
     const { start, end, tokens, pointerOnly } = group;
-    planned.push({start, end, tokens, pointerOnly, gain, refId, text: card.text, cardTokens, saved: gain});
+    planned.push({start, end, tokens, pointerOnly, gain, refId, text: card.text, cardTokens, saved: gain,
+      ...(group.logs&&{exactLog:true})});
     saved += gain;
     if (saved >= policy.target ||
         (saved >= (policy.relief ?? policy.minimum) && planned.length === cfg.maxCutsPerTurn)) break;

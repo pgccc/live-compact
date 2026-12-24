@@ -8,7 +8,11 @@ Use a local proxy or a native integration with Codex, Claude Code, Antigravity, 
 
 [Install DSH](#install-the-dsh-plugin) · [Set up Codex](#set-up-codex) · [Try one session](#try-one-session)
 
+Automatic mode is the default. Choose a strategy and [set prices per model](docs/PRICING.md).
+
 ## View compression statistics
+
+Use `live-compact status --period 7d` to see estimated net input changes after recall. Proxy replay savings count separately from new cards. Reported charges and catalog estimates have separate subtotals. See [net input and costs](docs/ADVANCED.en.md#net-input-and-costs).
 
 Both screenshots use the same **simulated data** to show the DSH 0.3.0 plugin and the 1.1.4 CLI.
 
@@ -94,6 +98,8 @@ npm run typecheck
 npm run build
 npm test
 npm run test:installer
+npm run test:package
+npm run bench:proxy
 npm run test:dsh  # Requires the DSH CLI
 ```
 
@@ -113,7 +119,7 @@ The proxy listens on a random loopback port and exits with the client. Client co
 
 ### Global CLI and persistent setup
 
-Install with `npm install -g live-compact@latest`. In a checkout, `npm run install:global` builds and copies the package to the global npm directory. You can also run `npm pack` on a build machine, transfer the archive, and install it with `npm install -g --ignore-scripts ./live-compact-1.1.4.tgz`.
+Install with `npm install -g live-compact@latest`. In a checkout, `npm run install:global` builds and copies the package to the global npm directory. You can also run `npm pack` on a build machine, transfer the archive, and install it with `npm install -g --ignore-scripts ./live-compact-1.2.0.tgz`.
 
 Use the following commands as an alternative to `init`.
 
@@ -147,6 +153,6 @@ live-compact stats
 
 ## Tests and comparisons
 
-[DSH long sessions](docs/DSH_STABILITY.md) · [Paired regression tests](docs/PAIRED_AB.md) · [Offline replay](docs/CONTINUITY_REPLAY.md) · [Codex costs](docs/ADAPTIVE_AB.md#english) · [Historical benchmarks](docs/BENCHMARK.md#english)
+[Model pricing and strategies](docs/PRICING.md) · [Task evaluation](docs/TASK_AB.md) · [Paired regression](docs/PAIRED_AB.md)
 
 Run `npm run bench -- 1` to test excerpts offline without a model or API key. Live evaluations incur charges. Check logs for private routes, paths and tool output before sharing.

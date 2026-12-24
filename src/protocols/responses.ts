@@ -54,7 +54,7 @@ function extractCallCommand(rawArgs: unknown): string {
   if (typeof rawArgs === "string") {
     try {
       const parsed = JSON.parse(rawArgs) as Record<string, unknown>;
-      for (const k of ["cmd", "command", "CommandLine", "path", "file_path", "query", "pattern"]) {
+      for (const k of ["cmd", "command", "CommandLine", "path", "file_path", "query", "pattern", "patch"]) {
         if (typeof parsed?.[k] === "string" && parsed[k]!.trim()) return parsed[k]!.trim();
       }
     } catch {

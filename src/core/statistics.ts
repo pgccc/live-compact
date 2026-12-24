@@ -1,4 +1,6 @@
 import { modelBreakdown, trendPeriods } from "./history.js";
+import { inputImpact } from "./impact.js";
+import { reasonSummary } from "./diagnostics.js";
 import type { GlobalStats } from "./types.js";
 
 type Compression = GlobalStats["compression"];
@@ -14,7 +16,7 @@ export function compressionTotals(value: unknown): Compression {
 }
 
 /** Counts and model labels only. No session IDs, prompts or tool outputs. */
-export function summarizeStats(stats: GlobalStats, source: "dsh" | "default", now = new Date()) {
+export function summarizeStats(stats: GlobalStats, source: "dsh" | "default", now = new Date(), period?: import("./history.js").Period) {
   const c = stats.compression;
   // DSH writes durable replacements and never counts replay as a modification.
   // Proxy modifications can be replay-only, and AGY reports only successful cuts.
@@ -24,8 +26,10 @@ export function summarizeStats(stats: GlobalStats, source: "dsh" | "default", no
   const triggered = dsh ? batches : stats.activity.compactedRequests;
   const updated = Date.parse(stats.updatedAt);
   return {
+    impact: inputImpact(stats.impact, now, period),
+    diagnostics: reasonSummary(stats.diagnostics, now, period),
     trackingSince: stats.history?.since ?? null,
-    periods: trendPeriods(stats.history, now),
+    periods: trendPeriods(stats.history, now).map(p => ({ ...p, impact: inputImpact(stats.impact, now, p.period) })),
     models: modelBreakdown({ batches, savedTokens: stats.totalSavedTokens }, [stats.byModel]),
     batches, cards: stats.totalNewCuts, savedTokens: stats.totalSavedTokens,
     compressionRate: c.originalTokens ? c.savedTokens / c.originalTokens : null,

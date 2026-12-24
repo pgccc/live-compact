@@ -1,3 +1,4 @@
+import { deliveryHint, literalDeclaration } from "./delivery.js";
 import { estimateJsonTokens } from "./tokens.js";
 import { FunctionSource, functionQuery } from "./function-recall.js";
 import { flatSettings, settingValue, logValue, numberedRead, readSourcePath, type ExactEvidence } from "./evidence-check.js";
@@ -194,6 +195,24 @@ function hasEvent(text: string, label: string) {
   return false;
 }
 
+// Resolve only an immediate, explicit reference. Never copy answer text, tool
+// commands or old instructions into a query, and never guess between files.
+function followupAnchor(text: string, previous: string) {
+  if (!previous || previous.length > 4096 || text.length > 512) return;
+  const fn = /(?:这|该|上面|刚才|上述|之前)(?:个|一|的)?(?:函数|方法)|\b(?:this|that|previous) (?:function|method)\b/i.test(text);
+  const binding = /(?:这个|该|上述|刚才的)(?:变量|常量|参数)|它的(?:定义|赋值|声明)|\b(?:this|that|previous) (?:variable|constant|parameter)\b/i.test(text);
+  if (!fn && !binding) return;
+  const prior = outputRequest(previous).lookup;
+  const paths = [...new Set(files(prior))];
+  if (paths.length > 1) return;
+  const symbols = prior.replace(dotted, token => isFile(token) ? " " : token);
+  const refs = new Set<string>();
+  for (const m of symbols.matchAll(/`([a-zA-Z_$][\w$]{1,79})`|\b([a-zA-Z_$][\w$]{1,79})\s*\(|\b([a-z]+[A-Z_][\w$]*)/g)) {
+    refs.add(m[1] ?? m[2] ?? m[3]!);
+  }
+  if (refs.size === 1) return { key: [...refs][0]!, path: paths[0] };
+}
+
 // A bare "what happened?" is insufficient. Match code-like names, quoted
 // words, explicit filenames, or a four-character phrase in a diagnostic query.
 function question(text: string, recent: string[] = [], previous = "") {
@@ -204,11 +223,12 @@ function question(text: string, recent: string[] = [], previous = "") {
   const diagnostic = isDiagnostic(text);
   const verbatim = /原行|逐字|完整一行|原样|整行|\b(?:verbatim|exact line|whole line)\b/i.test(text);
   const definition = /定义|赋值|声明|初始化|\b(?:declaration|defines?|definition|assignment|initializ\w*)\b/i.test(text);
-  const record = logField.test(text) && (diagnostic || /日志|记录|\blogs?\b/i.test(text));
+  const record = logField.test(text) && (diagnostic || /日志|记录|\blogs?\b/i.test(text) ||
+    (idFields.some(pattern => pattern.test(text)) && eventLabels(text).size > 0));
   const labels = record ? eventLabels(text) : new Map<string, string>();
   const field = idFields.find(pattern => pattern.test(text)) ?? logField;
   if (labels.size) return { keys: [...new Set(labels.values())], paths, recent, diagnostic, verbatim, definition,
-    record, labels, field, setting: false, structured: output.structured, nameOnly: output.nameOnly, fn: undefined };
+    record, labels, field, inherited: false, setting: false, structured: output.structured, nameOnly: output.nameOnly, fn: undefined };
   if (paths.length) text = text.replace(dotted, token => isFile(token) ? " " : token);
   for (const match of text.matchAll(/`([\w$\u3400-\u9fff]{2,80})`|([a-zA-Z_$][\w$]*)/g)) {
     const key = match[1] ?? match[2]!;
@@ -221,11 +241,16 @@ function question(text: string, recent: string[] = [], previous = "") {
   if (diagnostic) phrases(text, key => {
     if (keys.size < 12 && isDiagnostic(key.slice(2))) keys.add(key);
   });
+  const anchor = !record && !keys.size ? followupAnchor(text, previous) : undefined;
+  if (anchor) {
+    keys.add(anchor.key);
+    if (!paths.length && anchor.path) paths.push(anchor.path);
+  }
   const setting = !record && !verbatim && keys.size === 1 && /\.(?:toml|json)$/i.test(paths[0] ?? "") &&
     /只(?:返回|给出|输出)(?:原始)?值(?=[，。！？,!?.\s]|$)|\b(?:return|output) only (?:the )?(?:raw )?value\b/i.test(text);
-  return { keys: [...keys].slice(0, 12), paths, recent, diagnostic, verbatim, definition, record, labels, field, setting,
+  return { keys: [...keys].slice(0, 12), paths, recent, diagnostic, verbatim, definition, record, labels, field, inherited: !!anchor, setting,
     structured: output.structured, nameOnly: output.nameOnly,
-    fn: setting ? undefined : functionQuery(text, [...keys], outputRequest(previous.slice(0, 4096)).lookup) };
+    fn: setting ? undefined : functionQuery(text, [...keys]) };
 }
 type Question = ReturnType<typeof question>;
 type Tool = Pick<CanonicalItem, "text" | "wireIndex" | "command">;
@@ -341,7 +366,12 @@ class Evidence {
     const lines = raw.split("\n");
     if (raw.length < item.text.length) lines.pop();
     const first = this.verifiedRef && raw.startsWith("<path>") ? numberedRead(item.command, lines) : undefined;
-    if (this.wantFunctions) this.sources.push({source: new FunctionSource(lines), cut, paths, index: item.wireIndex});
+    if (this.wantFunctions) {
+      // Strip only validated host-added line numbers. Keep positions so
+      // archived offsets and user-visible coordinates cannot drift.
+      const code = first ? lines.map((row,i)=>i<3||i>=lines.length-3?"":row.slice(String(first+i-3).length+2)) : lines;
+      this.sources.push({source: new FunctionSource(code), cut, paths, index:item.wireIndex});
+    }
     if (!this.terms.size && !this.labels.size) return;
     const topic = new Set<string>();
     phrases(task.slice(0, 4096), key => { if (this.terms.has(key)) topic.add(key); });
@@ -395,12 +425,15 @@ class Evidence {
       const hit = entry.source.find(q.fn!);
       return hit ? [{...entry, ...hit}] : [];
     }).sort((a,b) => b.relevance - a.relevance || b.index - a.index);
+    if (q.inherited && (matchesByRank.length > 1 || !this.scanBudget)) return null;
     const best = matchesByRank[0];
     if (!best) return;
     const left = this.remaining.get(best.cut) ?? recallAllowance(best.cut.saved);
     const own = Math.min(left, totalBudget, QUESTION_BUDGET);
     const budget = host?.budget?.implementation ?? own;
-    let text = this.header + " 候选定义可能不完整，请按原文核对。";
+    const origin = best.paths.length===1 ? best.paths[0]!.split("/").at(-1) : undefined;
+    let text = this.header + " 候选定义可能不完整，请按原文核对。" +
+      (origin && /^[\w.-]{1,96}$/.test(origin) && q.paths.length ? " 来源文件 "+origin+"。" : "");
     let tokens = 0;
     let includedBinding = false;
     for (const part of best.parts) {
@@ -436,6 +469,32 @@ class Evidence {
     return {text, tokens, relevance:best.relevance};
   }
 
+  // No additional source scan. Only annotate a single visible binding, and
+  // charge for the whole rendered message before updating any allowance.
+  literal(q: Question, task: string, hint: string | undefined, budget: number) {
+    if (q.keys.length !== 1 || q.paths.length !== 1 || q.record || !this.scanBudget ||
+        !/字符串值|数值|常量值|变量的?值|\b(?:value of|numeric value|string value)\b/i.test(task)) return;
+    const key = q.keys[0]!;
+    const hits = this.hits.get(key);
+    if (!hits || hits.length >= 48) return;
+    const candidates = hits.filter(h => h.binding && matches(h.paths, q.paths));
+    if (candidates.length !== 1) return;
+    const hit = candidates[0]!;
+    const literal = literalDeclaration.exec(hit.text);
+    if (!literal || literal[1] !== key || hit.shown) return;
+    const value = literal[2] ?? literal[3] ?? literal[4]!;
+    const fields = JSON.stringify({key, literalType: literal[4] === undefined ? "string" : "number", value});
+    const raw = hit.lines[hit.line-1]!;
+    const body = this.header + "\n" + fields + evidenceBlock(hit.index,hit.line,[raw]);
+    const left = this.remaining.get(hit.cut) ?? recallAllowance(hit.cut.saved);
+    for (const text of hint ? [body + "\n" + hint, body] : [body]) {
+      const tokens = evidenceCost(text);
+      if (tokens > Math.min(left,budget,QUESTION_BUDGET) || !text.includes(raw)) continue;
+      this.remaining.set(hit.cut,left-tokens);
+      return {text,tokens};
+    }
+  }
+
   render(q: Question, contextual: boolean, totalBudget: number,
          host?: NoticeHost): {text:string; tokens:number; relevance?:number; exact?: ExactEvidence; alternate?: string} | undefined {
     const implementation = this.functionEvidence(q, totalBudget, host);
@@ -460,6 +519,7 @@ class Evidence {
         Number(q.diagnostic && b.diagnostic) - Number(q.diagnostic && a.diagnostic) ||
         Number(b.declared) - Number(a.declared) || proximity(a) - proximity(b) ||
         b.index - a.index || a.line - b.line);
+      if (q.inherited && ranked.filter(hit => hit.binding).length !== 1) continue;
       const first = ranked[0];
       if (!first) continue;
       const selected = q.record && q.field.test(first.text) ? ranked.filter(h => q.field.test(h.text)) :
@@ -511,6 +571,7 @@ class Evidence {
     // Round robin across terms so one common identifier cannot consume the budget.
     const seen = new Set<string>();
     let text = this.header;
+    if (event && records.size > 1) text += " 同一事件存在多条匹配记录，不能据此认定唯一编号。请核对文件、行号或时间。";
     if (q.verbatim) text += " 原行保留了缩进、注释和行末标点。";
     const adjacent = contextual && !q.verbatim && !q.record;
     let tokens = 0;
@@ -587,7 +648,7 @@ class Evidence {
 export function taskEvidence(task: string, previous = "") {
   const q = question(task, [], previous);
   if (!q.keys.length && !q.paths.length && !q.fn) return;
-  return (tools: Tool[], cardText: string, saved: number,
+  const search = (tools: Tool[], cardText: string, saved: number,
           available = QUESTION_BUDGET, verifiedRef?: string, measure?: (text: string) => number,
           repeated = measure !== undefined, exact?: ExactEvidence, budget?: NoticeBudget) => {
     const evidence = new Evidence([q], verifiedRef);
@@ -595,6 +656,22 @@ export function taskEvidence(task: string, previous = "") {
     for (const tool of tools) evidence.add(cut, tool);
     return evidence.render(q, false, available, verifiedRef && measure ? {measure, repeated, exact, budget} : undefined);
   };
+  // DSH evaluates one archive at a time. Check competing sources before
+  // budget and recency filtering could hide a second candidate.
+  const uniqueSource = q.inherited ? (tools: Tool[]) => {
+    let matchesFound = 0;
+    for (const tool of tools) {
+      if (q.paths.length && !matches(files(tool.command?.slice(0, 4096) ?? ""), q.paths)) continue;
+      if (tool.text.includes(q.keys[0]!) && ++matchesFound > 1) return false;
+    }
+    return matchesFound === 1;
+  } : undefined;
+  const event = q.record && q.labels.size === 1 ? q.labels.keys().next().value : undefined;
+  const matchingLog = event ? (tool: Tool) =>
+    (!q.paths.length || matches(files(tool.command?.slice(0, 4096) ?? ""), q.paths)) &&
+    tool.text.includes(event) && tool.text.split("\n").some(line =>
+      hasEvent(line, event) && q.field.test(line.replace(event, ""))) : undefined;
+  return Object.assign(search, { uniqueSource, matchingLog });
 }
 
 /** Index only verified, replaced tool text present in this very request. */
@@ -629,7 +706,10 @@ export function autoRecall(items: CanonicalItem[], cuts: Cut[], contextual = fal
       }
     }
     if (cuts[cursor] && cuts[cursor]!.start <= before) continue;
-    const note = index.render(q, contextual, totalBudget);
+    const current = items[before]!.text;
+    const literal = /字符串值|数值|常量值|变量的?值|\b(?:value of|numeric value|string value)\b/i.test(current);
+    const hint = literal ? deliveryHint(items.slice(0,before).filter(it=>it.isGenuineUserBoundary).map(it=>it.text),current) : undefined;
+    const note = (literal ? index.literal(q,current,hint,totalBudget) : undefined) ?? index.render(q, contextual, totalBudget);
     if (note) {
       result.push({before, ...note});
       totalBudget -= note.tokens;

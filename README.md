@@ -8,7 +8,11 @@
 
 [安装 DSH 插件](#安装-dsh-插件) · [接入 Codex](#一条命令接入-codex) · [临时试用](#临时试用)
 
+默认使用自动策略。也可以选择保守、均衡或节省模式，并[按模型配置价格](docs/PRICING.md)。
+
 ## 查看压缩情况
+
+用 `live-compact status --period 7d` 查看近七天的净输入变化。代理会计入旧卡重放，扣除单独回填的占用。DSH 设置页显示新增摘录和额外回填。上游回报的美元费用与目录估值分别统计。要判断少花了多少钱，请看[同任务开关对照](docs/TASK_AB.md)和[统计口径](docs/ADVANCED.md#实际少发多少费用怎么算)。
 
 以下两张截图使用同一组**模拟数据**，展示 DSH 插件 0.3.0 和命令行 1.1.4 的统计功能。
 
@@ -92,6 +96,8 @@ npm run typecheck
 npm run build
 npm test
 npm run test:installer
+npm run test:package
+npm run bench:proxy
 npm run test:dsh  # 需要本机安装 DSH CLI
 ```
 
@@ -109,7 +115,7 @@ node dist/cli.js run agy
 
 ### 方式 B：独立安装与常驻接入
 
-想使用全局命令，可执行 `npm install -g live-compact@latest`。在源码仓库执行 `npm run install:global`，会构建并复制到 npm 全局目录，不依赖源码目录。也可以在构建机执行 `npm pack`，把生成的包交给其他机器，用 `npm install -g --ignore-scripts ./live-compact-1.1.4.tgz` 安装。手动常驻接入和上面的一键安装任选其一。
+想使用全局命令，可执行 `npm install -g live-compact@latest`。在源码仓库执行 `npm run install:global`，会构建并复制到 npm 全局目录，不依赖源码目录。也可以在构建机执行 `npm pack`，把生成的包交给其他机器，用 `npm install -g --ignore-scripts ./live-compact-1.2.0.tgz` 安装。手动常驻接入和上面的一键安装任选其一。
 
 ```bash
 live-compact setup codex       # 只读预览，省略 codex 可检测本机配置目录
@@ -139,6 +145,6 @@ live-compact stats
 
 ## 测试与对照
 
-[DSH 长会话核验](docs/DSH_STABILITY.md) · [跨项目配对回归](docs/PAIRED_AB.md) · [离线回放](docs/CONTINUITY_REPLAY.md) · [Codex 成本对照](docs/ADAPTIVE_AB.md) · [历史基准](docs/BENCHMARK.md)
+[价格与策略配置](docs/PRICING.md) · [真实任务评测方法](docs/TASK_AB.md) · [配对回归](docs/PAIRED_AB.md)
 
 运行 `npm run bench -- 1` 可离线复测本地摘录，无需模型或 API 密钥。线上评测会产生费用。分享日志前请检查其中的路由、路径和工具输出。

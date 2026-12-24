@@ -13,19 +13,22 @@
 import { VERSION } from "../version.js";
 import { once } from "node:events";
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { brotliDecompressSync, gunzipSync, inflateSync, zstdDecompressSync } from "node:zlib";
+import { promisify } from "node:util";
+import type { InspectionStage } from "../core/diagnostics.js";
+import { brotliDecompress, gunzip, inflate, zstdDecompress } from "node:zlib";
 import type { PartialConfigInput } from "../core/config.js";
-import { GatewayPrices } from "./prices.js";
+import { resolvePrice, type Quote, estimateCharge } from "../core/model-prices.js";
+import { GatewayPrices, responseCharge } from "./prices.js";
 import { resolveEngineMode } from "../core/tokens.js";
 import { LiveCompactEngine } from "../core/engine.js";
-import type { CompactOutcome, ProtocolKind, UsageObservation } from "../core/types.js";
+import type { CompactOutcome, ModelPrices, ProtocolKind, UsageObservation } from "../core/types.js";
 import { isSelfProxyUrl, redactUrlForDisplay } from "../ops/clients.js";
 import { detectProtocolFromPath, getProtocolAdapter } from "../protocols/index.js";
 
 export interface ProxyServerOptions {
   host?: string;
   port?: number;
-  /** Unified upstream base URL (e.g. http://127.0.0.1:3425 when chaining to Magpie). */
+  /** Unified upstream base URL. */
   upstream?: string;
   /** Protocol-specific upstream overrides. */
   anthropicUpstream?: string;
@@ -69,21 +72,27 @@ function readBodyBuffer(req: IncomingMessage): Promise<Buffer> {
   });
 }
 
-function decodeBody(body: Buffer, contentEncoding: string | undefined): Buffer {
-  const options = { maxOutputLength: MAX_BODY_BYTES };
+const decodeGzip = promisify(gunzip);
+const decodeZstd = promisify(zstdDecompress);
+const decodeBr = promisify(brotliDecompress);
+const decodeDeflate = promisify(inflate);
+const MAX_USAGE_BYTES = 4 * 1024 * 1024;
+
+async function decodeBody(body: Buffer, contentEncoding: string | undefined): Promise<Buffer> {
+  const options = { maxOutputLength: MAX_BODY_BYTES, chunkSize: 128 * 1024 };
   switch (contentEncoding?.trim().toLowerCase()) {
     case undefined:
     case "":
     case "identity":
       return body;
     case "gzip":
-      return gunzipSync(body, options);
+      return decodeGzip(body, options);
     case "zstd":
-      return zstdDecompressSync(body, options);
+      return decodeZstd(body, options);
     case "br":
-      return brotliDecompressSync(body, options);
+      return decodeBr(body, options);
     case "deflate":
-      return inflateSync(body, options);
+      return decodeDeflate(body, options);
     default:
       throw new Error("Unsupported request content encoding");
   }
@@ -192,17 +201,20 @@ function maxTokenCount(current: number, next: number): number {
   return Number.isFinite(next) ? Math.max(current, next) : current;
 }
 
-function createSseUsageAccumulator(protocol: ProtocolKind) {
+function createSseUsageAccumulator(protocol: ProtocolKind, model?: string, quote?: ModelPrices | null) {
+  let charge: Pick<UsageObservation, "estimatedUSD" | "reportedUSD"> = {};
   const adapter = getProtocolAdapter(protocol);
   const inputIncludesCache = protocol === "anthropic";
   const decoder = new TextDecoder();
   let lineBuf = "";
+  let oversized = false;
   let inputTokens = 0;
   let outputTokens = 0;
   let cacheReadTokens = 0;
   let cacheWriteTokens = 0;
   let sawFinalUsage = false;
   let cacheReported = false;
+  let anthropicInput = false, anthropicFinal = false;
 
   const readLine = (line: string) => {
     const event = parseSseUsageData(line);
@@ -210,6 +222,18 @@ function createSseUsageAccumulator(protocol: ProtocolKind) {
     if (!usage) return;
     if (protocol === "responses" && (event as { type?: string })?.type === "response.completed") {
       sawFinalUsage = true;
+      charge = responseCharge(event, model, quote);
+    } else if (protocol !== "responses") {
+      const current = responseCharge(event, model, quote);
+      if (current.reportedUSD !== undefined || (charge.reportedUSD === undefined && current.estimatedUSD !== undefined))
+        charge = current;
+      if (protocol === "anthropic") {
+        const part = event as {type?:string; message?:{usage?:Record<string,unknown>}; usage?:Record<string,unknown>};
+        const start = part.message?.usage;
+        if (part.type === "message_start" && typeof start?.input_tokens === "number" &&
+            typeof start.cache_read_input_tokens === "number") anthropicInput = true;
+        if (part.type === "message_delta" && typeof part.usage?.output_tokens === "number") anthropicFinal = true;
+      }
     }
     if (usage.cacheReadTokens !== undefined) cacheReported = true;
     const cacheRead = usage.cacheReadTokens ?? 0;
@@ -229,13 +253,25 @@ function createSseUsageAccumulator(protocol: ProtocolKind) {
     push(chunk: Uint8Array) {
       const lines = (lineBuf + decoder.decode(chunk, { stream: true })).split("\n");
       lineBuf = lines.pop() ?? "";
-      for (const line of lines) readLine(line);
+      for (const line of lines) {
+        if (!oversized && line.length <= MAX_USAGE_BYTES) readLine(line);
+        oversized = false;
+      }
+      if (oversized || lineBuf.length > MAX_USAGE_BYTES) {
+        oversized = true;
+        lineBuf = "";
+      }
     },
     finish(meta: Pick<UsageObservation, "sessionKey" | "agent" | "model">): UsageObservation | undefined {
-      readLine(lineBuf + decoder.decode());
+      if (!oversized) readLine(lineBuf + decoder.decode());
       if (!(inputTokens || outputTokens || cacheReadTokens || cacheWriteTokens)) return undefined;
+      if (quote && protocol === "anthropic" && charge.reportedUSD === undefined) {
+        charge = anthropicInput && anthropicFinal && !cacheWriteTokens
+          ? { estimatedUSD: estimateCharge(quote, inputTokens + cacheReadTokens, cacheReadTokens, outputTokens, model) } : {};
+      }
       return {
         ...meta,
+        ...charge,
         protocol,
         inputTokens: inputTokens + (inputIncludesCache ? cacheReadTokens + cacheWriteTokens : 0),
         outputTokens,
@@ -246,9 +282,9 @@ function createSseUsageAccumulator(protocol: ProtocolKind) {
   };
 }
 
-function compactHeaders(outcome?: CompactOutcome): Record<string, string> {
+function compactHeaders(outcome?: CompactOutcome, failure?: InspectionStage): Record<string, string> {
   const { newCuts = 0, replayedCuts = 0, savedTokens = 0, modified, skippedReason } = outcome ?? {};
-  const status = newCuts > 0 ? "compacted"
+  const status = failure ? "inspection-failed:" + failure : newCuts > 0 ? "compacted"
     : modified ? "replayed"
     : skippedReason ? `skipped:${skippedReason}` : "passthrough";
   return {
@@ -286,6 +322,7 @@ export function createLiveCompactProxy(options: ProxyServerOptions = {}): {
         JSON.stringify({
           ok: true,
           service: "live-compact-proxy",
+          statsWriter: engine.store.stats.health,
           version: VERSION,
           enabled: engine.config.enabled,
           continuity: engine.config.continuity,
@@ -331,6 +368,8 @@ export function createLiveCompactProxy(options: ProxyServerOptions = {}): {
 
     let bodyBuf: Buffer | undefined;
     let outcome: CompactOutcome | undefined;
+    let quote: Quote | null | undefined;
+    let inspectionFailure: InspectionStage | undefined;
     const agent = inferAgentFromRequest(req, protocol);
     let model: string | undefined;
 
@@ -342,16 +381,26 @@ export function createLiveCompactProxy(options: ProxyServerOptions = {}): {
       if (protocol && bodyBuf && bodyBuf.byteLength > 0) {
         const contentType = String(req.headers["content-type"] || "").toLowerCase();
         if (contentType.includes("application/json") || contentType === "") {
+          let stage: InspectionStage = "decode";
           try {
-            const decoded = decodeBody(bodyBuf, req.headers["content-encoding"]);
+            const decoded = await decodeBody(bodyBuf, req.headers["content-encoding"]);
+            stage = "parse";
             const parsed = JSON.parse(decoded.toString("utf8")) as Record<string, unknown>;
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw Error("Invalid request");
             if (typeof parsed.model === "string") model = parsed.model;
-            const discover = protocol === "responses" && model && engine.config.enabled &&
-              engine.config.adaptive && engine.config.cacheReadRatio === undefined &&
-              Array.isArray(parsed.input) && !parsed.previous_response_id &&
-              resolveEngineMode(engine.config.engine, targetUrl, model) === "cloud";
+            if (!model && protocol === "gemini") model = new URL(targetUrl).pathname.match(/\/models\/([^/:]+):/)?.[1];
+            const cloud = resolveEngineMode(engine.config.engine, targetUrl, model) === "cloud";
+            const discover = model && engine.config.enabled && cloud && engine.config.adaptive &&
+              (protocol !== "responses" || (Array.isArray(parsed.input) && !parsed.previous_response_id));
+            stage = "prices";
+            const upstreamPrice = discover ? await prices.lookup(targetUrl, model!).catch(() => null) : null;
+            if (model && engine.config.enabled) {
+              const resolved = resolvePrice(model, engine.config.modelPrices, upstreamPrice);
+              if (cloud || resolved?.source === "custom") quote = resolved;
+            }
+            stage = "engine";
             const result = engine.processRequest(parsed, {
-              prices: discover ? await prices.lookup(targetUrl, model!) : undefined,
+              prices: discover ? quote : undefined,
               protocol,
               sessionHint: inferSessionHint(req, parsed),
               agent,
@@ -359,11 +408,16 @@ export function createLiveCompactProxy(options: ProxyServerOptions = {}): {
               upstreamUrl: targetUrl,
             });
             if (result.modified) {
+              stage = "serialize";
               bodyBuf = Buffer.from(JSON.stringify(result.body), "utf8");
             }
             outcome = result;
           } catch {
-            // Inspection failed: forward the original body and content encoding.
+            inspectionFailure = stage;
+            if (engine.config.enabled) engine.store.recordRequestStats({
+              agent, modified: false, newCuts: 0, replayedCuts: 0, savedTokens: 0,
+              decision: { reason: "inspection-" + stage },
+            });
           }
         }
       }
@@ -397,7 +451,8 @@ export function createLiveCompactProxy(options: ProxyServerOptions = {}): {
         respHeaders[key] = value;
       });
 
-      if (protocol) Object.assign(respHeaders, compactHeaders(outcome));
+      if (protocol) Object.assign(respHeaders, compactHeaders(outcome, inspectionFailure));
+      if (quote) respHeaders["x-live-compact-price-source"] = quote.source;
       res.writeHead(upstreamResp.status, respHeaders);
 
       if (!upstreamResp.body) {
@@ -409,46 +464,44 @@ export function createLiveCompactProxy(options: ProxyServerOptions = {}): {
       const isStream = respContentType.includes("text/event-stream");
 
       const sessionKey = outcome?.sessionKey || "unknown";
-      if (isStream) {
-        const reader = upstreamResp.body.getReader();
-        const usage = protocol ? createSseUsageAccumulator(protocol) : undefined;
-        let completed = false;
-        try {
-          while (!ac.signal.aborted) {
-            const { done, value } = await reader.read();
-            if (done) {
-              completed = true;
-              break;
-            }
-            usage?.push(value);
-            const ok = res.write(Buffer.from(value));
-            if (!ok && !ac.signal.aborted) {
-              await once(res, "drain", { signal: ac.signal });
-            }
+      const reader = upstreamResp.body.getReader();
+      const usage = protocol && isStream ? createSseUsageAccumulator(protocol, model, quote) : undefined;
+      // Forward immediately. Retain only bounded JSON for optional usage accounting.
+      let chunks: Uint8Array[] | undefined = !isStream && protocol && upstreamResp.ok &&
+        respContentType.includes("application/json") ? [] : undefined;
+      let size = 0;
+      let completed = false;
+      try {
+        while (!ac.signal.aborted) {
+          const { done, value } = await reader.read();
+          if (done) {
+            completed = true;
+            break;
           }
-        } finally {
-          // Codex may close after response.completed, before the upstream EOF.
-          // Count a parsed terminal event once, never a partial usage update.
-          if (completed || usage?.hasFinalUsage) {
-            const observation = usage?.finish({ sessionKey, agent, model });
-            if (observation && upstreamResp.ok) engine.recordUsage(observation, Boolean(outcome?.newCuts));
+          usage?.push(value);
+          if (chunks) {
+            size += value.byteLength;
+            if (size <= MAX_USAGE_BYTES) chunks.push(value);
+            else chunks = undefined;
           }
-          if (!completed) {
-            await reader.cancel().catch(() => {});
-          }
+          if (!res.write(value) && !ac.signal.aborted) await once(res, "drain", { signal: ac.signal });
         }
-        if (!res.writableEnded) res.end();
-      } else {
-        const ab = await upstreamResp.arrayBuffer();
-        const outBuf = Buffer.from(ab);
-        if (!res.writableEnded) res.end(outBuf);
-        if (upstreamResp.ok && protocol && respContentType.includes("application/json")) {
-          try {
-            const parsedReply = JSON.parse(outBuf.toString("utf8"));
-            engine.observeResponse(protocol, parsedReply, { sessionKey, agent, model }, Boolean(outcome?.newCuts));
-          } catch {}
+      } finally {
+        if (!completed) await reader.cancel().catch(() => {});
+        // Codex may disconnect after response.completed but before EOF.
+        if (completed || usage?.hasFinalUsage) {
+          const observation = usage?.finish({ sessionKey, agent, model });
+          if (observation && upstreamResp.ok) engine.recordUsage(observation, Boolean(outcome?.newCuts));
         }
       }
+      if (completed && chunks && protocol) {
+        try {
+          const reply = JSON.parse(Buffer.concat(chunks, size).toString("utf8"));
+          const charge = responseCharge(reply, model, quote);
+          engine.observeResponse(protocol, reply, { sessionKey, agent, model, ...charge }, Boolean(outcome?.newCuts));
+        } catch { /* A non-JSON response can still be forwarded. */ }
+      }
+      if (!res.writableEnded) res.end();
     } catch (error) {
       if (ac.signal.aborted) {
         if (!res.writableEnded) res.end();
@@ -458,11 +511,12 @@ export function createLiveCompactProxy(options: ProxyServerOptions = {}): {
       if (!res.headersSent) {
         res.writeHead(502, {
           "content-type": "application/json",
-          ...(protocol && compactHeaders(outcome)),
+          ...(protocol && compactHeaders(outcome, inspectionFailure)),
         });
         res.end(JSON.stringify({ error: { message: `live-compact-proxy upstream error: ${message}` } }));
       } else if (!res.writableEnded) {
-        res.end();
+        // Do not present a truncated upstream response as a successful EOF.
+        res.destroy();
       }
     } finally {
       res.off("close", onClose);
@@ -489,10 +543,12 @@ export function createLiveCompactProxy(options: ProxyServerOptions = {}): {
           resolve({ host, port: boundPort });
         });
       }),
-    close: () =>
-      new Promise((resolve, reject) => {
+    close: async () => {
+      await new Promise<void>((resolve, reject) => {
         server.closeAllConnections?.();
         server.close((err) => (err ? reject(err) : resolve()));
-      }),
+      });
+      await engine.store.stats.drain();
+    },
   };
 }

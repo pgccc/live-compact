@@ -13,7 +13,8 @@ import { runSession } from "./paired-session.mjs";
 const read = file => readFileSync(file, "utf8");
 const hash = file => createHash("sha256").update(readFileSync(file)).digest("hex");
 const load = file => import(pathToFileURL(resolve(file)).href);
-const gateway = "http://127.0.0.1:3425/v1";
+const origin = process.env.LIVE_COMPACT_BENCH_UPSTREAM?.replace(/\/+$/, "");
+const gateway = origin + "/v1";
 const timeout = ms => ({ signal: AbortSignal.timeout(ms), redirect: "error" });
 const jsonLines = file => read(file).split("\n").filter(Boolean).map(line => JSON.parse(line));
 
@@ -55,9 +56,9 @@ export function report(dir, abc) {
 }
 
 async function catalog(id) {
-  assert.ok(id?.includes("/"), "Supply the exact provider/model ID from Magpie");
+  assert.ok(id?.trim(), "Supply the exact model ID from the test gateway");
   const res = await fetch(gateway + "/models", timeout(10000));
-  if (!res.ok) throw Error("Magpie catalog HTTP " + res.status);
+  if (!res.ok) throw Error("Test catalog HTTP " + res.status);
   const model = (await res.json()).data.find(m => m.id === id);
   assert.ok(model && Number.isSafeInteger(model.context_length) && model.context_length > 0, "Unknown model or window");
   return { id, context_length: model.context_length, pricing: model.pricing ?? null };
@@ -73,7 +74,7 @@ async function complete(info, messages, evaluate, save) {
       body: JSON.stringify({ model: info.model, messages, temperature: 0, stream: false, max_tokens: 8192 }),
     });
     status = res.status;
-    if (!res.ok) throw Error("Magpie HTTP " + status);
+    if (!res.ok) throw Error("Test gateway HTTP " + status);
     const { model, choices, id, usage } = await res.json();
     const choice = choices?.[0];
     assert.equal(model, info.model, "Gateway changed model");
@@ -109,6 +110,7 @@ async function main() {
     meter: { ...string, default: "dist/core/tokens.js" }, corpus: string, out: string,
     model: string, rounds: { ...string, default: "2" }, report: string, live: flag, resume: flag,
   } });
+  if (args.live) assert.ok(origin && new URL(origin).origin === origin, "Set LIVE_COMPACT_BENCH_UPSTREAM to a dedicated benchmark origin");
   if (args.report) {
     assert.ok(!args.live && !args.resume, "Reports are offline");
     console.log(JSON.stringify(report(args.report, args.abc), null, 2));

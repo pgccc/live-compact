@@ -169,13 +169,31 @@ function Overview({ stats }) {
     if (period !== "all") setRange(period);
   }
   const { measured, compressionRate, triggerRate, cacheReadRate } = stats;
+  const impact = stats.periods?.find(p => p.period === range)?.impact;
   const rate = value => formatRate(value, "—");
   return (
     <>
       <Trends stats={stats} range={range} setRange={selectPeriod} />
+      {impact?.netTokens != null && <section style={{ ...panel, display: "grid", gap: 10 }} aria-label="输入变化">
+        <div style={row}>
+          <strong>{periodLabels[range]} · 估算净{impact.netTokens < 0 ? "增加" : "减少"}</strong>
+          <strong style={{ fontSize: 22, color: impact.netTokens > 0 ? accent : "inherit" }}>
+            {number(Math.abs(impact.netTokens))} tokens
+          </strong>
+        </div>
+        <div style={row}><span>新增摘录减少</span><span>{number(impact.newTokens)}</span></div>
+        <div style={row}><span>另行回填占用</span><span>{number(impact.extraRecallTokens)}</span></div>
+        <div style={label}>已扣除摘录卡和卡内证据，另行回填只扣一次。旧卡后续复用不重复计入。</div>
+        {!!impact.observations && <div style={{ ...label, borderTop: border, paddingTop: 10 }}>
+          用量记录 {number(impact.observations)} 条 · 输入 {number(impact.inputTokens)}（含缓存读取 {number(impact.cacheReadTokens)}）· 输出 {number(impact.outputTokens)}
+        </div>}
+        {impact.reportedSpendUSD != null && <div style={row}><span>上游回报 · {impact.reported} 条</span><strong>${impact.reportedSpendUSD.toFixed(8)}</strong></div>}
+        {impact.estimatedSpendUSD != null && <div style={row}><span>模型估算 · {impact.priced} 条</span><strong>${impact.estimatedSpendUSD.toFixed(8)}</strong></div>}
+        <div style={label}>缓存读取和普通输入的单价可能不同。费用变化需要与关闭压缩的同类任务对照。</div>
+      </section>}
       <ModelSavings stats={stats} period={allModels ? "all" : range} onChange={selectPeriod} />
       <div style={panel}>
-        <div style={label}>累计节省 · 估算 tokens</div>
+        <div style={label}>累计新增摘录减少 · 估算 tokens</div>
         <div style={{ fontSize: 34, lineHeight: 1.4, fontWeight: 600, color: accent }}>
           {number(stats.savedTokens)}
         </div>

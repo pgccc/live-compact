@@ -11,9 +11,10 @@
 
 import { randomUUID } from "node:crypto";
 import { autoRecall, recallAllowance } from "./auto-recall.js";
-import { AdaptiveCosts, expectedInputSavings, recallReserve } from "./cost.js";
+import { AdaptiveCosts, expectedInputSavings, recallReserve, payback, remainingRequests } from "./cost.js";
 import { getProtocolAdapter } from "../protocols/index.js";
 import { resolveConfig, type PartialConfigInput } from "./config.js";
+import { postCutReads } from "./task-state.js";
 import { planBatch, schedule } from "./continuity.js";
 import { finishedToolRounds, buildCard, formatShadowBackup, isPinnedMessage, selectNextCut } from "./plan.js";
 import { generateRefId, ShadowStore } from "./shadow.js";
@@ -108,6 +109,9 @@ export class LiveCompactEngine {
           newCuts: result.newCuts,
           replayedCuts: result.replayedCuts,
           savedTokens: newSavedTokens, originalTokens,
+          // Reconcile against the actual pre/post estimates, including replays.
+          replayTokens: result.totalTokensBefore - result.totalTokensAfter +
+            (result.autoRecallTokens ?? 0) - newSavedTokens,
           rewriteTokens: result.rewriteTokens,
           compactMs, decision,
         });
@@ -264,7 +268,9 @@ export class LiveCompactEngine {
     const inFlightBackups = new Set<string>();
 
     const cfg = this.config;
-    const originalRounds = cfg.continuity ? finishedToolRounds(view.items).length : 0;
+    const rounds = cfg.continuity ? finishedToolRounds(view.items) : [];
+    const originalRounds = rounds.length;
+    const rereads = replayedCuts ? postCutReads(view.items, rounds, ledger.cuts, slices.filter(s => s.replacement)) : undefined;
     const previousCut = ledger.cuts.at(-1);
     const initialItems = slices.map(s => s.item);
     const initialTotal = view.overheadTokens + initialItems.reduce((sum, it) => sum + it.tokens, 0);
@@ -273,31 +279,43 @@ export class LiveCompactEngine {
       previousCut?.highWater, initialItems, { modelWindow: cfg.adaptive }) : undefined;
     const policy = evaluation?.policy;
     const decision: DecisionDiagnostics = evaluation?.diagnostics ?? { total: initialTotal };
+    if (rereads) decision.readsAfterCut = rereads.size;
     // A confirmed window approaching exhaustion takes precedence over an
     // automatic price forecast. Never infer urgency from the fallback size.
     const knownWindow = cfg.contextWindow ?? meta.contextWindow ?? meta.prices?.contextWindow;
+    const previous = this.prefixes.get(prefixKey);
+    const prefixStable = previous && previous.length <= initialItems.length &&
+      previous.hash === computeSpanHash(initialItems, 0, previous.length - 1);
+    // Defer a warm rewrite on a direct user follow-up, but never block
+    // predicted exhaustion, a changed branch or an imminent overflow.
+    const followup = initialItems.at(-1)?.isGenuineUserBoundary && prefixStable &&
+      this.costs.cachedPrefix(prefixKey) > 0 && forecast && knownWindow &&
+      knownWindow - initialTotal > Math.max(knownWindow * .05, 2 * (decision.growth ?? 0), 2 * forecast.extraOutput);
     const rescue = dynamic && Number.isSafeInteger(knownWindow) && knownWindow! > 0 &&
-      (policy?.high || decision.predictive);
+      ((policy?.high && !followup) || decision.predictive);
     const waitingForPrice = !rescue && adaptive && adaptive.status !== "active";
     const batch = policy && !waitingForPrice
       ? planBatch(initialItems, cfg, policy, text => adapter.estimateCheckpointTokens(text),
-          "cut", !hasRecallTool, undefined, evaluation?.diagnostics)
+          "cut", !hasRecallTool, undefined, evaluation?.diagnostics, rereads)
       : [];
     // Price the complete batch before committing the first card. Only its earliest
     // replacement invalidates a cached suffix. Each card has its own recall reserve.
     const withinBudget = (start: number, gains: number[], total: number) => {
       if (ratio === undefined || rescue) return true;
-      const previous = this.prefixes.get(prefixKey);
-      const end = previous && previous.length <= initialItems.length &&
-        previous.hash === computeSpanHash(initialItems, 0, previous.length - 1) ? previous.length : initialItems.length;
+      const end = prefixStable ? previous.length : initialItems.length;
       const warmTokens = firstNewCutIndex === undefined
         ? initialItems.slice(start, end).reduce((sum, it) => sum + it.tokens, 0) : 0;
-      const window = forecast?.window ?? cfg.cachePaybackRequests;
+      const window = forecast ? remainingRequests(taskText, forecast.window,
+        (knownWindow ?? Infinity) - total, decision.growth ?? 0) : cfg.cachePaybackRequests;
       const saved = gains.reduce((sum, gain) => sum + gain, 0);
       const reserve = automatic ? gains.reduce((sum, gain) => sum + recallReserve(
         recallAllowance(gain), forecast?.extraOutput ?? cfg.recallOutputTokens,
         forecast?.outputRatio ?? cfg.outputPriceRatio, ratio, window, hasRecallTool ? total - saved : 0,
       ), 0) : 0;
+      decision.remainingSteps = window;
+      const recurringEvidence = automatic ? gains.reduce((sum, gain) => sum + recallAllowance(gain), 0) : 0;
+      const firstReserve = reserve - recurringEvidence * (window - 1) * ratio;
+      decision.paybackSteps = payback(saved, warmTokens, ratio, firstReserve, recurringEvidence);
       const expectedSavings = expectedInputSavings(saved, warmTokens, ratio, window) - reserve;
       cacheDecision ??= { warmTokens, expectedSavings, recallReserve: reserve, deferred: expectedSavings <= 0 };
       return expectedSavings > 0;
@@ -556,7 +574,7 @@ export class LiveCompactEngine {
   observeResponse(
     protocol: ProtocolKind,
     reply: unknown,
-    meta: { sessionKey?: string; agent?: string; model?: string },
+    meta: { sessionKey?: string; agent?: string; model?: string; estimatedUSD?: number; reportedUSD?: number },
     newCut = false,
   ): void {
     const adapter = getProtocolAdapter(protocol);
@@ -568,6 +586,8 @@ export class LiveCompactEngine {
       agent: meta.agent,
       model: meta.model,
       ...usage,
+      ...(meta.reportedUSD !== undefined && { reportedUSD: meta.reportedUSD }),
+      ...(meta.estimatedUSD !== undefined && { estimatedUSD: meta.estimatedUSD }),
     }, newCut);
   }
 }

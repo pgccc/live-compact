@@ -1,0 +1,11 @@
+model,round,turn,target,removed,source_matched,conflicting,call_hint,contract,correct,success,input,cached,uncached,output,reported_usd,estimated_usd
+DeepSeek-V4.1-Flash,1,0,setup,,,,,,,,27496,0,27496,4,,0.0041268000
+DeepSeek-V4.1-Flash,1,1,setup,,,,,,,,11521,768,10753,43,,0.0016410540
+DeepSeek-V4.1-Flash,1,2,earliest,1,1,0,0,1,1,1,11693,11520,173,144,,0.0001469100
+DeepSeek-V4.1-Flash,1,3,latest,1,1,0,0,1,1,1,11862,11648,214,24,,0.0000814440
+DeepSeek-V4.1-Flash,1,4,other,1,1,0,0,1,1,1,12016,0,12016,30,,0.0018204000
+DeepSeek-V4.1-Flash,2,0,setup,,,,,,,,27500,0,27500,115,,0.0041940000
+DeepSeek-V4.1-Flash,2,1,setup,,,,,,,,11519,512,11007,72,,0.0016957860
+DeepSeek-V4.1-Flash,2,2,latest,1,1,0,0,1,0,0,11692,11456,236,52,,0.0001009680
+DeepSeek-V4.1-Flash,2,3,earliest,1,1,0,0,1,0,0,11865,768,11097,25,,0.0016818540
+DeepSeek-V4.1-Flash,2,4,other,1,1,0,0,1,0,0,12037,0,12037,29,,0.0018229500

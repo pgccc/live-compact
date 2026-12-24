@@ -2,14 +2,15 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DshCompact, dshItems } from "../dist/adapters/dsh.js";
 import { LiveCompactEngine } from "../dist/core/engine.js";
 import { finishedToolRounds, isToolFailure } from "../dist/core/plan.js";
 import { schedule } from "../dist/core/continuity.js";
 
-const root = process.argv[2] || join(process.env.DSH_HOME || join(homedir(), ".dsh"), "sessions");
+const root = process.argv[2];
+assert.ok(root, "Supply an explicit directory of authorized DSH fixtures");
 // Replay the full prefix to warm up cooldown, replacements and usage before counting a holdout.
 const since = process.env.SINCE ? Date.parse(process.env.SINCE) : -Infinity;
 const until = process.env.UNTIL ? Date.parse(process.env.UNTIL) : Infinity;

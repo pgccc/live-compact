@@ -40,6 +40,8 @@ npx --yes live-compact@latest status --period 7d
 
 ![命令行统计，展示压缩率、每天的压缩次数与各模型节省量（模拟数据）](https://raw.githubusercontent.com/pgccc/live-compact/main/docs/images/cli-status.png)
 
+新版设置页会按选中的时间段显示估算净变化。新增卡片减少的 tokens 已扣除卡内证据，再减去额外回填，结果可能为净增加。后续复用持久化卡片的收益无法直接测量，不重复累计。用量来自宿主回报，费用差额需要关闭压缩的同任务对照。追问“这个函数返回什么？”时，可沿用上轮用户明确指定的文件与符号。
+
 将 `7d` 换成 `today` 或 `30d` 可切换范围，加 `--json` 可读取完整数值。命令行和插件都读取本机的 `stats.json`。
 
 ### 如何理解统计
@@ -86,7 +88,7 @@ npm run pack:dsh
 
 - **桌面版**　在「插件 → 添加插件」粘贴 `packages/dsh-live-compact-pro` 的绝对目录，确认安装并启用。请保留该目录和编译产物。桌面版通过应用管理自己的 profile。
 - **本机商店**　在仓库根目录运行 `npm run market:dsh`。在「插件 → 实验性插件」开启自定义插件市场，然后在「发现 → 添加索引源」粘贴 `http://127.0.0.1:3437/index.json`，搜索 Live Compact Pro，点击安装并确认。端口被占用时用 `PORT=3438 npm run market:dsh`。安装后可移除本地索引并按 Ctrl+C 关闭服务。重新从本地索引下载安装需重新启动服务。
-- **命令行**　在仓库根目录执行 `dsh plugin --profile headless add "$PWD/.build/dsh/dsh-live-compact-pro-0.3.0.tgz"`。网页版把 headless 换成 web。
+- **命令行**　在仓库根目录执行 `dsh plugin --profile headless add "$PWD/.build/dsh/dsh-live-compact-pro-0.4.0.tgz"`。网页版把 headless 换成 web。
 
 三种方式任选一种。按 DSH 提示重启或重新加载。建议先开新会话试用，避免与其他自动压缩插件同时使用。插件保留 DSH 自带的压力保护和 `/compact`。
 
@@ -96,7 +98,7 @@ npm run pack:dsh
 - 首行显示本机累计估算减少的 token、批次和卡片数。详情包括本次加载后当前会话最近至多 100 个步骤的触发率，以及本机累计触发率和缓存读取占比。估算减少量只计每次新替换的差值，实际计费以供应商为准。统计文件为 `$DSH_HOME/dsh-live-compact-pro/stats.json`。
 - 每次模型步骤前检查当前会话，按上表选择可压缩范围。不会跨越已有检查点，也会跳过用户输入、系统指令、附件和未配对的工具调用。备份写入及 SHA-256 回读校验成功才提交。压缩会丢失部分细节。
 - 模型可调用 `live_compact_recall(ref_id, pattern?, start_line?, limit?)` 读取同一会话的备份。pattern 为忽略大小写的字面子串，最多 256 字符。省略 pattern 时从 start_line 指定的行开始。默认返回 120 行，最多 400 行、24,000 字符。
-- 备份保存在 `$DSH_HOME/dsh-live-compact-pro/shadow`。备份含可见历史文本、命令和工具输出，可能含敏感信息。插件不保存推理块。自动价格查询只访问下述本机 Magpie 目录。DSH 会把卡片与召回结果发给当前模型。备份满额后优先轮转旧文件，当前会话可见的卡片在该次写入时受保护，其他会话的旧引用可能过期。
+- 备份保存在 `$DSH_HOME/dsh-live-compact-pro/shadow`。备份含可见历史文本、命令和工具输出，可能含敏感信息。插件不保存推理块。价格解析不主动访问任何本机网关。DSH 会把卡片与召回结果发给当前模型。备份满额后优先轮转旧文件，当前会话可见的卡片在该次写入时受保护，其他会话的旧引用可能过期。
 - 在「插件」中禁用或卸载可停止后续压缩。已写入会话的卡片仍保留，卸载后召回工具不可用。DSH 会话日志及独立备份不会随插件卸载而删除。
 
 `/live-compact` 分别显示本次加载后当前会话最近 100 步及本机自开始统计以来的压缩触发率、自动补回占比和估算补回量。一次新增多张卡只计一步，重放旧卡不计新增。补回量反映送达情况，回答正确性需另行评测。日志问题可用引号指定完整中文、英文或混合事件名。核验通过后可展示匹配原行、工具序号与行号，指定文件时仅显示工具命令中可确认的短文件名。
@@ -156,11 +158,13 @@ npm run pack:dsh
     # adaptive: true
 ```
 
-手动 `cacheReadRatio` 优先。默认自适应模式下，供应商名为 `magpie` 且达到常规门槛后，插件通常在压力不足 75% 时从 `http://127.0.0.1:3425/v1/models` 查询当前模型的精确报价。请求不带对话或凭据，不跟随重定向，超时 1.2 秒。非空目录缓存 15 分钟，失败或空目录等待 60 秒。云端模型用报价和历史命中量估算缓存回本。
+`strategy` 可选 `auto`（默认）、`conservative`、`balanced`、`economy`。插件使用宿主提供的报价，缺失时依次读取 `modelPrices` 的供应商/模型键、模型键、内置参考价。每百万文本 tokens 的美元单价示例为 `{"strategy":"auto","modelPrices":{"vendor/model-a":{"input":1,"cached":0.1,"output":4}}}`。手动 `cacheReadRatio` 仅覆盖调度比例。详见[价格及策略](https://github.com/pgccc/live-compact/blob/main/docs/PRICING.md)。
 
-上次已按高压策略压缩、当前有用户文本待发送时，查询报价的上限提高至 85%。在 75% 至不足 85% 区间，如果同一会话和模型上次请求有缓存命中，插件会再次估算替换历史的成本。预计无法回本时推迟压缩，仍可召回已有卡片。首次高压压缩、工具连续执行、达到 85% 或预测触发窗口保护时，自动价格判断让位于窗口保护。
+对有同路由历史用量的短追问，插件估算首次改写影响的缓存和回本请求数。恢复会话时也可利用上一条有效回复的用量。若剩余空间大于窗口的 5% 且超过两倍近期增长估值，插件可以继续保护前缀。若实际容量不足或预测到溢出，则优先释放空间。缺少单价时按缓存读价为零保守评估这类追问。手动价格比不走这层自动保护。
 
-无可用报价的自适应云端会话，按会话、供应商和模型参考上次请求实际报告的缓存读取量。首次替换点之前的前缀不计入风险。若可能受影响的缓存量超过本批净省量的两倍，常规压缩会等待更大的批次，`/live-compact` 显示原因和估算量。上述高压后追问同样适用这项等待，其他高压或预测触发窗口保护时跳过。该规则假设缓存从输入开头连续命中，不能保证每次都省钱。未命中、缺少计量或关闭自适应时沿用原窗口策略。
+`/live-compact` 在有计量时显示预计回本次数和评估范围。精确数值问题可按文件和符号回填原始声明。对用户明确约定的 JSON 字段，可附带简短格式提醒，原文优先。不会为核对再调用一次模型。首次交付前的提醒不会禁用后续纠偏。固定编号的严格双字段约定在高压下可间隔至少 12 条用户消息再次提醒，可见历史最多四次，保留最后一次给纠错。
+
+均衡模式在高压时最多比较六个额外起点。自动和均衡模式有至少三次连续增长计量后，会按近期输入增长、缓存读价及未命中风险估算回本次数和观察期。样本不足时默认上限为六次，稳定后可增至 24 次。热缓存要求上次命中至少 90%、未命中风险不超过 5%、读价不超过普通输入的 10%。当预测余量超过 512 tokens、窗口的 2% 和三步增长量时，可以推迟原本由 5% 余量触发的改写，也可等待工具链结束。满窗或预测溢出仍优先释放空间。`/live-compact` 可查看暂缓原因和观察期。热缓存下均衡模式还会显示“保留前缀完全未命中”的保守回本请求数，可延迟的改写也需通过这项检查。实际计价仍使用原始单价。
 
 指定价格比后，默认按会话和模型观察缓存使用量，动态估算回收窗口。设置 `adaptive: false` 改为固定 6 次请求。手动指定价格比后不查询价格目录。每个模型步骤最多新增 maxCutsPerTurn 张卡片。
 
@@ -170,6 +174,10 @@ npm run pack:dsh
 
 `npm run pack:dsh` 在 `.build/dsh/` 生成预编译的 npm 压缩包和 format 1 的 index.json。公开分发时先发布经过验证的压缩包，再将索引放到 HTTPS 静态地址，核对版本与发布时间。也可以按 [dshmarket 收录流程](https://dshmarket.com/zh/guides/publish-a-plugin/) 向社区目录提交包含 npm 包名、仓库子目录和双语简介的条目。构建、测试和启动本地索引均不会执行公开发布。
 
+## 0.4.0 更新
+
+新增四种压缩策略和按模型计价。保守模式在缓存失效后暂缓有损历史改写。改进跨文件绑定和快照恢复提示，减少重复的工作提醒。可按需启用状态推演预算和预留构建提醒。详见[回归结果](https://github.com/pgccc/live-compact/blob/main/docs/SIMULATION_100.md)。
+
 ## 0.3.0 修复
 
 原文回查使用整数行号，每次最多返回 400 行。成本预测将非有限的输出 token 数按 0 处理。正整数配置小于 1 时使用后备值。
@@ -178,9 +186,39 @@ npm run pack:dsh
 
 - **跨轮去重**。已答对的精确问题可以复用仍可见的原文。若后来答错或回答 `UNKNOWN`，用户再次提问时可以重新补回证据。
 - **共享召回额度**。来源卡额度不足时，已唯一核验的日志编号、源码原行和简单配置值可以使用同会话其他已核验可见卡的余额。每题 512 tokens、会话可见通知 4,096 tokens 的上限不变。插件不额外调用模型。
-- **按模型统计**。在设置页查看各模型的压缩批次和估算节省量，也可使用配套的 Node.js 命令行 `live-compact@1.1.4`。
+- **按模型统计**。在设置页查看各模型的压缩批次和估算节省量，也可使用配套的 Node.js 命令行 `live-compact@1.2.0`。
 
 [长会话实验记录](https://github.com/pgccc/live-compact/blob/main/docs/DSH_STABILITY.md)分别列出真实问答、历史回放和模拟拒答后的证据送达率。
+
+### 自主修改与构建提醒
+
+当用户明确要求实际修改并构建、编译或运行测试时，插件会在上下文允许的情况下提醒模型检查、写入和验证。读取不代表已写入，最后一次改动之前的检查不能证明新版本通过。工具记录必须能够配对。只读诊断、取消要求或工具仍在执行时不提示修改。相同阶段在同一问题中最多提醒一次，总计至多四次，单次最多 128 个估算 tokens。设置 `workReminders: false` 可关闭。提醒不会代替模型调用工具，不授予权限，也不会单独发起推理请求。
+
+若宿主报告写入或构建工具参数校验失败，插件会提醒模型检查必填字段并在原授权范围内更正。同一问题不重复发送同阶段提醒。模型仍可主动停止。评测桥的两次参数纠正预算仅适用于合成项目评测，插件本身不会重放调用。
+
+同名函数问题请指定文件。DSH 会读取当前会话已校验的历史快照，并按用户明确要求的最早或最近一次读取选择实现。文件或版本歧义无法解除时不把候选当作唯一实现。
+
+均衡模式下，压缩后追问刚构建的函数时，插件可根据成功配对的写入和构建记录补充简单的 JS 或 TS 函数声明。按版本提问时请在修改要求和追问中明确同一个版本。最多覆盖本轮修改后的前三条追问。提示不包含预先计算的答案，关闭 `autoRecall` 可停用。
+
+### 偶发冷缓存与保守模式
+
+一次零命中后，近期可复用输入连续恢复时可以重新启用热缓存保护。`/live-compact` 可查看恢复状态和计入额外冷启动风险的持续回本预测。保守模式在没有压缩卡时不主动添加格式和工作提醒，保留独有源码与工具旁的可见说明。满足条件的重复日志以连续行号和原文表示，不合并相似但不同的记录。非紧急改写要求预计能够覆盖再次未命中的风险，只有稳定的完整重复日志才把观察上限延长到 48 次。模型自行决定的额外步骤、输出变化和上游缓存波动都可能提高实际账单。
+
+### 后续改写成本
+
+已有压缩记录时，插件会单独核算下一次旧历史改写的持续收益，预计不回本且仍有窗口余量时可延后。对于刚读取的高重复状态日志，可折叠连续相同行。部分不规则日志、JS 或 TS 数据声明及 TypeScript 诊断文件可以提取重复结构中的数字串。数字模板在本地还原并逐行比对，通过后才有资格替换。仅改变工具结果正文，保留原消息身份、调用编号和顺序。需要逐行原文时请明确说明。失败、附件、受保护文件和无法确认配对时不执行此类折叠。原始读取结果仍可按本会话的引用编号回查。
+
+自动模式还可核对最近两次成功构建中的跨文件调用。入口函数保持不变、其同目录直接依赖已更新时，明确指定版本并给出数字或布尔参数的追问可收到简短声明提示。路径、版本或写入证据有歧义时跳过。提示不执行代码，关闭 `autoRecall` 可停用。
+
+对于大型手写源码，插件可去掉读取工具附带的行号，保留文件正文。明确只读且点名一个 Python 顶层函数时，非保守模式也可能仅展示该函数和可识别的本地调用。此类摘录会省略其他内容。需要完整文件请明确要求原文。跨语言诊断归档可压缩重复路径，错误信息和源坐标不会被删除。自动模式还可核对两次成功构建中同目录的多层调用，分开提示两个版本的局部声明。
+
+遇到可识别的跨文件依赖、全局变量或函数重绑定时，插件保留源码正文。保守模式在超过调度窗口且无法压缩历史时，仍可去除新读取结果中的行号或重复诊断路径，前提是能逐行还原。自动、均衡和节省模式可在严格双字段 JSON 约定下提醒模型区分事件前状态、内层调用和跨步更新。若近期成对的 Python 读取体现导入与函数引用，各策略可提示绑定、嵌套快照和原地恢复的语义，不提供答案。快照提示至少间隔五条用户消息。保守模式在缓存大幅失效后短暂推迟非必要的历史改写，遇到重复失效会多观察一次稳定命中。整批均为可无损折叠的重复日志且通过回本检查时，不额外等待。实际费用仍受缓存命中和输出长度影响。
+
+可选设置 `rollbackOutputLimit` 对只读回滚和连续调用推演提供单步输出上限（256 至 16,384），原请求已设上限时保持原值。`resumeEmptyWork` 可在明确要求修改和构建、已成功写入且回答为空、计量为零时允许同一轮续行一次。插件提示已有写入和验证状态，不自动重放工具。两项默认关闭，续行请求可能增加费用。
+
+可选设置 `simulationOutputLimit` 接受 256 至 16,384 的整数。连续事件、回滚和重复调用可使用该上限。较轻的嵌套绑定最多使用 1,800，普通任务不变。已指定的请求上限优先。`rollbackOutputLimit` 同时配置时，对匹配的回滚任务优先。模拟预算可以延续到同一轮成功的单次读取之后。
+
+仅当宿主已单独预留一次验证机会时，才将 `verificationAfterTools` 设为常规操作额度（1 至 60）。插件仅在明确要求改动和验证、操作均配对完成、写入成功且尚未验证时发一次提示。宿主负责限制额外操作、核验构建和执行权限。插件不会提高硬额度或自行执行命令。关闭 `workReminders` 会一并关闭此提示。两项新设置均默认关闭。
 
 ## English quick start
 
@@ -188,9 +226,11 @@ Automatically compacts older tool output in long sessions, keeps recent steps in
 
 For verified literal answers, the plugin can reuse an identical visible notice across direct text exchanges, including after a restart. The original answer must match the verified value. A later incorrect or empty answer to the same key, a tool step, or an incomplete exchange stops reuse. Only a new user question can trigger another notice within the existing budget. The plugin never requests another model completion to validate or correct a reply.
 
-Adaptive scheduling can query the local Magpie model catalog for the active Magpie route. When no price is available, a cloud session can defer a routine cut if it risks invalidating more than twice the tokens it would save. High or predicted window pressure takes priority. Automatic notices include a verified card ID and keep tool metadata separate from the quoted source.
+Pricing uses host metadata, then modelPrices overrides, then public references. The plugin never queries a local gateway for prices. When no price is available, a cloud session can defer a routine cut if it risks invalidating more than twice the tokens it would save. Short follow-ups can defer a costly rewrite until immediate or predicted window pressure requires space. Automatic notices include a verified card ID and keep tool metadata separate from the quoted source.
 
 Growth prediction is enabled by default. Use `predictive: false` for static scheduling. New cards can retain relevant tool lines for the pending question. Automatic evidence notices are on by default and persist in the conversation. Set `autoRecall: false` to disable them. Function questions can retrieve definitions and local dependencies from the same tool result. For structured answers, a short reminder about fields, nesting and types may follow the excerpt. When a plain function name is requested, it can label the outer declaration separately from the implementation. This hint uses the remaining budget and does not rewrite model output. The plugin counts pending messages once and applies a bounded allowance for input underestimation to new growth only. Only visible checkpoints with verified same-session tool ranges are eligible. The plugin limits notices to 512 tokens per question and 4,096 across visible notices. Each verified card contributes up to 1,024 tokens. Function implementations and uniquely verified log IDs, source lines and scalar settings can use spare credit from other visible, verified cards in the same session. An exact lookup needs a question ID to borrow. The full notice counts against the shared balance and the source card’s limit of one quarter of its savings. Optional hints and unverified excerpts cannot borrow. Changing only the optional guidance does not invalidate an earlier correct answer. For a verbatim request with one best matching declaration or assignment, the notice labels the target line. On the first lookup, a short excerpt may include the target and one neighboring declaration from the same tool output, up to 144 characters in total. When a visible notice already references that card, a separate excerpt can include up to two lines on each side, capped at 240 characters in total. For a single quoted Chinese event with one matching log record, the notice can point out the identifier field on that line. If the excerpt would exceed the budget or window limit, the plugin tries the target line alone. The stats command reports scheduling decisions and backup usage.
+
+Version 0.4.0 adds four strategies, per-model pricing and cache recovery protection for lossy history changes. Use `simulationOutputLimit` to opt into a larger allowance for state simulations. Only set `verificationAfterTools` when your host separately reserves a build action. The plugin leaves tool permissions and execution to the host.
 
 Version 0.3.0 fixes recall pagination, positive integer settings and cost forecasts for non-finite output counts. The plugin requires DSH `>=0.3.0-rc.1`. Desktop shows one notification per new batch. The V4 title meters the last range. Expand it for batch totals and every excerpt and recall ID. For unique, verified literal answers, use `/live-compact` to inspect recent checks and `/live-compact-check` to recheck the latest mismatch locally. Use `/live-compact-answer` with a precise question or leave the argument blank to check the latest eligible question directly. No model call is required. DSH stores the result in the session command log. The plugin never retries or rewrites a settled reply. On Desktop and Web, `/live-compact` opens a statistics dialog even before the first message. Press Esc to close it. In an existing conversation, the command row also expands to show the full result.
 

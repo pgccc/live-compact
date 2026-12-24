@@ -27,10 +27,10 @@ set -- --a .build/paired/a.mjs --b .build/paired/b.mjs --meter .build/paired/met
 npm run bench:paired -- "$@" --out .build/paired/dry
 ```
 
-下面第一条命令会经本机 Magpie 的 3425 端口发送公开源码和合成日志并产生费用。请核对目录里的完整模型 ID。默认两轮共 304 次模型请求，每组 8 条长会话，最多 104 对计分题。温度为 0，最大输出为 8192 tokens。新实验须使用新的输出目录。
+下面第一条命令会经专用测试网关（须设置 `LIVE_COMPACT_BENCH_UPSTREAM` 为不含路径和凭据的源地址，并指定 `LIVE_COMPACT_BENCH_MODEL`）发送公开源码和合成日志并产生费用。请核对目录里的完整模型 ID。默认两轮共 304 次模型请求，每组 8 条长会话，最多 104 对计分题。温度为 0，最大输出为 8192 tokens。新实验须使用新的输出目录。
 
 ```sh
-npm run bench:paired -- "$@" --out .build/paired/run --model openkodo/deepseek-v4.1-flash-1214 --live
+npm run bench:paired -- "$@" --out .build/paired/run --model "$LIVE_COMPACT_BENCH_MODEL" --live
 node scripts/paired-ab.mjs --report .build/paired/run > .build/paired/result.json
 ```
 
@@ -50,7 +50,7 @@ node scripts/paired-ab.mjs "$@" --out .build/paired/abc-small --window 128000
 实测使用模型目录窗口，禁止用 `--window` 覆盖。下面第一条命令会产生费用。两轮共 24 条会话、456 次请求，最多 104 组三方计分题。
 
 ```sh
-node scripts/paired-ab.mjs "$@" --live --model openkodo/deepseek-v4.1-flash-1214 --out .build/paired/abc-run
+node scripts/paired-ab.mjs "$@" --live --model "$LIVE_COMPACT_BENCH_MODEL" --out .build/paired/abc-run
 node scripts/paired-ab.mjs --report .build/paired/abc-run --abc > .build/paired/abc-result.json
 ```
 
@@ -62,7 +62,7 @@ node scripts/paired-ab.mjs --report .build/paired/abc-run --abc > .build/paired/
 
 ```sh
 node scripts/paired-ab.mjs "$@" --post-cut --out .build/paired/post-cut-dry
-node scripts/paired-ab.mjs "$@" --post-cut --live --model openkodo/deepseek-v4.1-flash-1214 --out .build/paired/post-cut-run
+node scripts/paired-ab.mjs "$@" --post-cut --live --model "$LIVE_COMPACT_BENCH_MODEL" --out .build/paired/post-cut-run
 node scripts/paired-ab.mjs --report .build/paired/post-cut-run > .build/paired/post-cut.json
 ```
 

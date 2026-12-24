@@ -163,7 +163,7 @@ function budgetHistory(t: TestContext) {
   const task = "根据 job.js 的 `pickItem` 函数实现，调用后返回什么？只输出 JSON。";
   const body = ["function pickItem(values, index) {", "  const offset = index + 1;",
     "  return values[offset];", "}"].join("\n");
-  function archived(file: string, data: string) {
+  function archived(file: string, data: string, offset=0) {
     const messages: Message[] = [];
     const comment = file.endsWith(".toml") ? "# " : "";
     for (let i = 0; i < 6; i++) {
@@ -174,7 +174,7 @@ function budgetHistory(t: TestContext) {
         type:"text", text:(comment+"header\n").repeat(300) + (i ? "tail" : data) + ("\n"+comment+"row\n").repeat(300),
       }]});
     }
-    const nodes = messages.map((m,seq) => ({seq:seq+1,tokens:m.role==="tool"?9200:100,heuristicTokens:100}));
+    const nodes = messages.map((m,seq) => ({seq:offset+seq+1,tokens:m.role==="tool"?9200:100,heuristicTokens:100}));
     const [cut] = engine.prepareBatch("s", {provider:"test",model:"test"}, messages, nodes, 60000,
       () => 300, {contextWindow:65000});
     assert.ok(cut);
@@ -428,4 +428,77 @@ test("reusing a verified answer preserves a tight card budget for a different ev
   assert.equal(history.filter(m => m.source.kind === "live-compact-recall").length, 2);
   // Even when the allowance is used up, local verification remains available.
   assert.equal(engine.localAnswer("s", history, query)?.value, "XY-521");
+});
+
+test("DSH resolves the previous file across verified cards and declines ambiguous follow-ups", t => {
+  const {engine, job, archived} = budgetHistory(t);
+  const second = archived("other.js", "function pickItem() { return 76543; }");
+  const ask = (prior: string) => engine.taskRecall("s", [job, second,
+    {id:"user", role:"user",source:{kind:"user"}, content:[{type:"text", text:prior}]}],
+    "这个函数返回什么？", estimateTextTokens, "followup");
+  const note = ask("分析 job.js 中的 `pickItem`");
+  assert.equal(note?.refId, job.id);
+  assert.match(note!.text, /values\[offset\]/);
+  assert.doesNotMatch(note!.text, /76543/);
+  assert.equal(ask("分析 `pickItem`"), undefined);
+  assert.equal(ask("分析 missing.js 的 `pickItem`"), undefined);
+});
+
+test("the same log event in two archives requires a file-qualified follow-up", t => {
+  const { engine, archived, log, query } = budgetHistory(t);
+  const other = archived("other.log", "worker=BatchFlushTimeout trace_id=OTHER-00");
+  const ask = (text:string) => engine.taskRecall("s",[log, other],text,estimateTextTokens,"question");
+  assert.equal(ask(query.replace("In audit.log ", "")), undefined);
+  assert.equal(ask(query)?.refId, log.id);
+});
+
+test("DSH verifies a literal and contract across restarts, but declines stale or ambiguous values", t=>{
+  const {engine, archived, shadowDir} = budgetHistory(t);
+  const card=archived("values.ts",'const jobCode = "0008";');
+  const second=archived("values.ts",'const jobCode = "0009";');
+  const rule:Message={role:"user",id:"policy",source:{kind:"user"},content:[{type:"text",
+    text:"审阅编号 000ABC。后续每次只返回 JSON，必须包含 ticket 和 value 两个字段，ticket 始终使用审阅编号。"}]};
+  const read=(host:DshCompact, history:Message[],budget=512)=>host.taskRecall("s",history,
+    "values.ts 中的 jobCode 的字符串值是什么？",estimateTextTokens,"next",budget);
+  const first=read(engine,[rule,card])!;
+  assert.equal(first.refId,card.id);
+  assert.match(first.text,/0008/);
+  assert.match(first.text,/000ABC/);
+  assert.match(first.text,/const jobCode = "0008"/);
+  assert.deepEqual(read(new DshCompact({shadowDir}),[rule,card]),first);
+  assert.equal(read(engine,[rule,card],1),undefined);
+  assert.equal(read(engine,[rule,card,{id:"new",role:"tool",source:{kind:"tool"},
+    content:[{type:"text",text:"const jobCode = 3"}]}]),undefined);
+  assert.doesNotMatch(read(engine,[rule,card,second])?.text??"",/已核对压缩前的声明/);
+});
+
+test("DSH selects the requested file and read version even after session restoration",t=>{
+  const {engine,archived,shadowDir}=budgetHistory(t);
+  const first=archived("old.ts","function retryRequest(n) {\n  return n * 2;\n}");
+  const other=archived("new.ts","function retryRequest(n) {\n  return n * 3;\n}");
+  const ask=(e:DshCompact,question:string,history:Message[])=>e.taskRecall("s",history,question,estimateTextTokens,"later");
+  const note=ask(engine,"new.ts 中 retryRequest 返回什么？",[first,other]);
+  assert.match(note!.text,/return n \* 3;/);
+  assert.doesNotMatch(note!.text,/return n \* 2;/);
+  assert.equal(note!.refId,other.id);
+  assert.equal(ask(engine,"retryRequest 函数返回什么？",[first,other]),undefined);
+  assert.deepEqual(ask(new DshCompact({shadowDir}),"new.ts 中 retryRequest 返回什么？",[first,other]),note);
+  const updated:Message={id:"edit",role:"assistant",source:{kind:"model"},content:[{type:"tool-call",name:"edit",
+    id:"change",arguments:JSON.stringify({file_path:"new.ts"})}]};
+  assert.equal(ask(engine,"最新 new.ts 中 retryRequest 返回什么？",[first,other,updated]),undefined);
+  assert.equal(ask(engine,"最初 new.ts 中 retryRequest 返回什么？",[first,other,updated])?.refId,other.id);
+});
+
+test("versioned DSH retrieval uses real archived event order and not the position of a card",t=>{
+  const {archived,shadowDir}=budgetHistory(t);
+  const original=archived("lib/item.ts","function retryRequest(n) { return n + 2; }",100);
+  const current=archived("lib/item.ts","function retryRequest(n) { return n + 4; }",400);
+  const unrelated=archived("tests/item.ts","function retryRequest(n) { return n + 20; }",300);
+  const host=new DshCompact({shadowDir});
+  const ask=(task:string)=>host.taskRecall("s",[current,unrelated,original],task,estimateTextTokens,"later");
+  assert.equal(ask("最早 lib/item.ts 中 retryRequest 返回什么？")?.refId,original.id);
+  assert.equal(ask("最近一次读取的 lib/item.ts 中 retryRequest 返回什么？")?.refId,current.id);
+  assert.equal(ask("lib/item.ts 中 retryRequest 返回什么？"),undefined);
+  assert.equal(ask("最新 item.ts 中 retryRequest 返回什么？"),undefined);
+  assert.equal(ask("第2版 lib/item.ts 中 retryRequest 返回什么？"),undefined);
 });

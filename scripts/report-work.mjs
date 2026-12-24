@@ -1,7 +1,7 @@
 // Compare explicit pairs only. Do not pool historical runs with new versions.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { workMetrics } from "./work-case.mjs";
+import { compareWork, workMetrics } from "./work-case.mjs";
 
 const paths = process.argv.slice(2);
 assert.equal(paths.length, 2, "Expected off/result.json and auto/result.json");
@@ -21,5 +21,4 @@ const results = [off, auto].map(run => {
 });
 const [a, b] = results;
 assert.equal(a.cuts, 0);
-console.log(JSON.stringify({ project: off.project, off: a, auto: b, exercised: b.cuts > 0,
-  costChange: a.estimatedUSD ? b.estimatedUSD / a.estimatedUSD - 1 : null }, null, 2));
+console.log(JSON.stringify({ project: off.project, strategy: auto.strategy ?? "unspecified", off: a, auto: b, ...compareWork(a, b) }, null, 2));

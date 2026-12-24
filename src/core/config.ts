@@ -2,7 +2,11 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type { EngineMode, LiveCompactConfig } from "./types.js";
 
+import { parseModelPrices } from "./model-prices.js";
+
 export const DEFAULT_CONFIG: LiveCompactConfig = {
+  strategy: "auto",
+  modelPrices: {},
   enabled: true,
   continuity: true,
   predictive: true,
@@ -86,6 +90,8 @@ function parseAgents(value: unknown): string[] | undefined {
 }
 
 export interface PartialConfigInput {
+  strategy?: unknown;
+  modelPrices?: unknown;
   enabled?: unknown;
   continuity?: unknown;
   predictive?: unknown;
@@ -164,7 +170,12 @@ export function resolveConfig(
       DEFAULT_CONFIG.keepRounds,
   );
 
+  const strategy = explicit.strategy ?? env.LIVE_COMPACT_STRATEGY ?? "auto";
+  if (strategy !== "auto" && strategy !== "conservative" && strategy !== "balanced" && strategy !== "economy")
+    throw Error("strategy must be auto, conservative, balanced or economy");
   return {
+    strategy,
+    modelPrices: parseModelPrices(explicit.modelPrices ?? env.LIVE_COMPACT_MODEL_PRICES),
     continuity,
     predictive: parseBool(explicit.predictive) ?? parseBool(env.LIVE_COMPACT_PREDICTIVE) ?? DEFAULT_CONFIG.predictive,
     contextWindow: parsePositiveInt(explicit.contextWindow ?? env.LIVE_COMPACT_CONTEXT_WINDOW),

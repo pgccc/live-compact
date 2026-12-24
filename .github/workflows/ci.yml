@@ -1,0 +1,54 @@
+name: CI
+on: [push, pull_request, merge_group]
+permissions:
+  contents: read
+jobs:
+  core:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, node: '22.18.0' }
+          - { os: macos-latest, node: '24' }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run test:installer
+      - run: npm run test:package
+      - run: node scripts/prepare-ci-corpus.mjs
+      - name: Run full offline suite including paired fixtures
+        env:
+          LC_STRESS_ROUNDS: '10'
+          LIVE_COMPACT_PAIRED_CORPUS: .build/paired/corpus
+          LIVE_COMPACT_PAIRED_ENGINE: dist/adapters/dsh.js
+        run: |
+          set -o pipefail
+          npm test | tee test-output.log
+          grep -Eq 'skipped 0$' test-output.log
+  dsh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.19.0'
+          cache: npm
+      - run: npm ci
+      - run: npm run pack:dsh && node --test scripts/test-dsh-client.mjs
+      # The npm host has a higher Node minimum than the plugin.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26.15.0'
+          cache: npm
+      - run: npm install --prefix .build/dsh-ci --no-audit --no-fund @deepseek-ai/dsh@0.3.0-rc.4
+      - run: DSH_BIN="$PWD/.build/dsh-ci/node_modules/.bin/dsh" node scripts/test-dsh.mjs
+      - name: Exercise isolated multi-file edit, type check and rebuild offline
+        run: DSH_BIN="$PWD/.build/dsh-ci/node_modules/.bin/dsh" node scripts/dsh-multi.mjs

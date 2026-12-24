@@ -15,7 +15,7 @@ export interface History {
 
 const pad = (n: number) => String(n).padStart(2, "0");
 
-function localDay(now: Date, offset = 0): string {
+export function localDay(now: Date, offset = 0): string {
   // Calendar arithmetic keeps the local date stable across 23/25-hour days.
   const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset, 12);
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;

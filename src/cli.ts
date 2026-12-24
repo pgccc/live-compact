@@ -22,10 +22,10 @@ import * as zlib from "node:zlib";
 import { runAgyHookFromStdin } from "./adapters/agy-hook.js";
 import { resolveConfig } from "./core/config.js";
 import { periods, type Period } from "./core/history.js";
-import { formatCount, formatRate, summarizeStats } from "./core/statistics.js";
+import { compressionStatus, printCompression, cmdStats } from "./ops/cli-stats.js";
 import { ShadowStore } from "./core/shadow.js";
 import { modelLabel } from "./core/tokens.js";
-import { parseCatalog } from "./proxy/prices.js";
+import { resolvePrice, PRICE_DATE } from "./core/model-prices.js";
 import { startMcpStdioServer } from "./mcp/server.js";
 import {
   disableClient,
@@ -150,7 +150,7 @@ All Commands:
   live-compact stats [--json]                     Show compaction, automatic recall, cache stats and storage
   live-compact cleanup [--days N] [--apply] [--json] Preview expired data, --apply removes it (default 30 days)
   live-compact list [--limit N] [--json]           Inspect recent backup references across sessions
-  live-compact doctor [--json] [--model ID]       Check runtime, storage, Magpie prices & client paths
+  live-compact doctor [--json] [--model ID]       Check runtime, storage, offline reference prices & client paths
   live-compact recall <ref_id>                    Inspect backed-up original text from terminal
   live-compact setup [targets...]                 Preview detected clients and print integration commands
 
@@ -158,7 +158,8 @@ Proxy options (for \`start\`):
   --config <path>                     Load proxy settings JSON (default used by background service)
   --host <addr>                       Bind address (default: 127.0.0.1)
   --port <num>                        Listen port (default: 3426)
-  --upstream <url>                    Unified upstream (e.g. http://127.0.0.1:3425 for Magpie)
+  --upstream <url>                    Unified upstream URL
+  --strategy <name>                   auto (default), conservative, balanced or economy
   --anthropic-upstream <url>          Upstream for /v1/messages
   --openai-upstream <url>             Upstream for /v1/responses, /backend-api/codex/responses, /v1/chat/completions
   --gemini-upstream <url>             Upstream for Gemini :generateContent / :streamGenerateContent
@@ -212,6 +213,7 @@ async function cmdRun(rest: string[]): Promise<void> {
   let recallOutputTokens: string | undefined;
   let cacheReadRatio: number | undefined;
   let cachePaybackRequests: number | undefined;
+  let strategy: string | undefined;
   let engine: string | undefined;
   const clientArgs: string[] = [];
 
@@ -246,6 +248,8 @@ async function cmdRun(rest: string[]): Promise<void> {
       if (!validCostFlag(tok, raw)) return;
       if (tok === "--cache-read-ratio") cacheReadRatio = Number(raw);
       else cachePaybackRequests = Number(raw);
+    } else if (tok === "--strategy" && rest[i + 1]) {
+      strategy = rest[++i];
     } else if (tok === "--engine" && rest[i + 1]) {
       engine = rest[++i];
     } else {
@@ -262,7 +266,7 @@ async function cmdRun(rest: string[]): Promise<void> {
       cliEntryPath: cliEntryPath(),
       noMcp,
       upstreamOverride,
-      compactOptions: { predictive, contextWindow, minTokens, keepRounds, engine, adaptive, cacheReadRatio, cachePaybackRequests, autoRecall, outputPriceRatio, recallOutputTokens },
+      compactOptions: { strategy, predictive, contextWindow, minTokens, keepRounds, engine, adaptive, cacheReadRatio, cachePaybackRequests, autoRecall, outputPriceRatio, recallOutputTokens },
     });
     process.exit(code);
   } catch (error) {
@@ -533,89 +537,6 @@ async function cmdDisable(positional: string[], flags: Record<string, string | b
   }
 }
 
-function compressionStatus(period?: Period) {
-  const cfg = resolveConfig();
-  const dsh = resolve(process.env.DSH_HOME || join(homedir(), ".dsh"), "dsh-live-compact-pro");
-  const local = resolve(cfg.shadowDir);
-  const sources = { dsh, default: local };
-  return (["dsh", "default"] as const).flatMap(source => {
-    const dir = sources[source];
-    if (source === "default" && dir === dsh) return [];
-    if (!existsSync(join(dir, "stats.json"))) return [];
-    let stats;
-    try {
-      stats = summarizeStats(new ShadowStore(dir, cfg.shadowMaxBytes).readStats(true), source);
-      if (period) stats.periods = stats.periods.filter(item => item.period === period);
-    } catch {
-      stats = null;
-    }
-    return [{ source, dir, stats }];
-  });
-}
-
-function sparkline(values: number[]) {
-  const peak = Math.max(...values);
-  const levels = "▁▂▃▄▅▆▇█";
-  return values.map(n => n ? levels[Math.ceil(n * levels.length / peak) - 1] : "·").join("");
-}
-
-function printTrends(stats: ReturnType<typeof summarizeStats>, detail: boolean) {
-  if (!stats.trackingSince) {
-    console.log("  Trends          : No dated statistics yet. Tracking starts with the updated plugin or CLI.");
-    return;
-  }
-  const labels = { today: "Today", "7d": "Last 7 days", "30d": "Last 30 days" };
-  const row = (label: string, batches: number, tokens: number) =>
-    `    ${label.padEnd(13)} ${formatCount(batches).padStart(6)} ${batches === 1 ? "batch  " : "batches"}  ${formatCount(tokens).padStart(12)} saved tokens`;
-  console.log(`  Trends          : Local time, tracking since ${stats.trackingSince.replace("T", " ")}`);
-  for (const { period, batches, savedTokens, points } of stats.periods) {
-    console.log(row(labels[period], batches, savedTokens));
-    if (!detail && period !== "30d") continue;
-    if (points.length > 1) {
-      console.log(`    Batches       ${sparkline(points.map(p => p.batches))}  (${period === "today" ? "hourly" : "daily"})`);
-      console.log(`    Saved tokens  ${sparkline(points.map(p => p.savedTokens))}`);
-    }
-    if (detail) for (const p of points) {
-      const time = period === "today" ? p.time.slice(11) + ":00" : p.time;
-      console.log(row(time, p.batches, p.savedTokens));
-    }
-  }
-}
-
-function printModels(rows: ReturnType<typeof summarizeStats>["models"], period = "all time") {
-  if (!rows.length) return;
-  console.log(`  By model (${period})`);
-  for (const { model, batches, savedTokens } of rows) {
-    console.log(`    ${model ?? "Unattributed"}  ${formatCount(batches)} ${batches === 1 ? "batch" : "batches"}  ${formatCount(savedTokens)} saved tokens`);
-  }
-}
-
-function printCompression(reports: ReturnType<typeof compressionStatus>) {
-  if (!reports.length) console.log("Live Compact · No local or DSH statistics recorded yet.\n");
-  for (const { source, dir, stats } of reports) {
-    console.log(`Live Compact · ${source === "dsh" ? "DSH" : "Default"} (${dir})`);
-    if (!stats) {
-      console.log("  Unable to read stats.json.\n");
-      continue;
-    }
-    const m = stats.measured;
-    const sample = m.batches
-      ? `${formatCount(m.originalTokens)} → ${formatCount(m.cardTokens)} tokens across ${formatCount(m.batches)} measured batches`
-      : "requires a batch measured by the updated plugin or CLI";
-    const scope = source === "dsh" ? "batches" : "tracked batches";
-    console.log(`  Compactions     : ${formatCount(stats.batches)} ${scope} | ${formatCount(stats.cards)} cards`);
-    console.log(`  Saved tokens    : ${formatCount(stats.savedTokens)} (estimated)`);
-    console.log(`  Compression rate: ${formatRate(stats.compressionRate)} (${sample})`);
-    console.log(`  Trigger rate    : ${formatRate(stats.triggerRate)} (${formatCount(stats.triggered)}/${formatCount(stats.tracked)} tracked steps)`);
-    console.log(`  Cache read      : ${formatRate(stats.cacheReadRate)}`);
-    const selected = stats.periods.length === 1 ? stats.periods[0] : undefined;
-    printTrends(stats, !!selected);
-    printModels(selected?.models ?? stats.models, selected?.period);
-    if (stats.updatedAt) console.log(`  Last updated    : ${stats.updatedAt}`);
-    console.log();
-  }
-}
-
 async function cmdService(positional: string[], flags: Record<string, string | boolean>, reports?: ReturnType<typeof compressionStatus>): Promise<void> {
   const action = positional[0]?.toLowerCase();
   const dryRun = Boolean(flags["dry-run"]);
@@ -629,6 +550,11 @@ async function cmdService(positional: string[], flags: Record<string, string | b
       process.stdout.write(`${JSON.stringify({ ...status, compression: reports }, null, 2)}\n`);
     } else {
       if (reports) printCompression(reports);
+      const writer = status.statsWriter;
+      if (writer && (writer.pending || writer.dropped)) {
+        console.log(`  Proxy statistics since start | pending ${writer.pending} | dropped ${writer.dropped}`);
+        if (writer.dropped) console.log("  Totals may be incomplete. Check directory permissions and free space.");
+      }
       process.stdout.write(
         `Service (${status.platform}): ${status.installed ? "installed" : "not installed"}\n` +
           `  path   : ${status.servicePath || "(unsupported platform)"}\n` +
@@ -709,6 +635,7 @@ async function cmdStart(flags: Record<string, string | boolean>): Promise<void> 
     geminiUpstream,
     compactOptions: {
       agents: typeof flags.agents === "string" ? flags.agents : fileCfg?.agents,
+      strategy: flags.strategy ?? fileCfg?.strategy, modelPrices: fileCfg?.modelPrices,
       continuity: fileCfg?.continuity,
       predictive: flags["no-predictive"] ? false : fileCfg?.predictive,
       batchMinSavings: fileCfg?.batchMinSavings,
@@ -775,33 +702,20 @@ async function cmdDoctor(flags: Record<string, string | boolean>): Promise<void>
     }),
   );
 
-  const url = "http://127.0.0.1:3425/v1/models";
-  let httpStatus: number | null = null;
   const model = typeof flags.model === "string" ? flags.model : undefined;
-  let pricedModels = 0;
-  let ratios: { cacheReadRatio: number; outputPriceRatio: number } | undefined;
-  try {
-    const response = await fetch(url, { signal: AbortSignal.timeout(500), redirect: "manual" });
-    httpStatus = response.status;
-    if (response.ok) {
-      const entries = parseCatalog(await response.json());
-      pricedModels = entries.size;
-      const rate = model && entries.get(model);
-      if (rate) ratios = { cacheReadRatio: rate.cached / rate.input, outputPriceRatio: rate.output / rate.input };
-    } else {
-      await response.body?.cancel();
-    }
-  } catch {
-    // Magpie is optional. Any HTTP response confirms reachability.
-  }
-  const magpie = { url, reachable: httpStatus !== null, httpStatus, pricedModels, model: model && modelLabel(model), ratios };
+  const file = readProxyConfig(typeof flags.config === "string" ? resolve(flags.config) : join(shadowDir, "proxy.json"));
+  const config = resolveConfig({modelPrices:file?.modelPrices, strategy:flags.strategy ?? file?.strategy});
+  const rate = model && resolvePrice(model, config.modelPrices);
+  const pricing = { model: model && modelLabel(model), strategy: config.strategy,
+    source: rate ? rate.source : "unknown", referenceDate: PRICE_DATE,
+    perMillionUSD: rate ? { input: rate.input * 1e6, cached: rate.cached * 1e6, output: rate.output * 1e6 } : null };
   const node = {
     version: process.version,
     zstdDecompressSync: typeof zlib.zstdDecompressSync === "function",
   };
 
   if (flags.json) {
-    process.stdout.write(`${JSON.stringify({ node, shadow, magpie, clients }, null, 2)}\n`);
+    process.stdout.write(`${JSON.stringify({ node, shadow, pricing, clients }, null, 2)}\n`);
     return;
   }
 
@@ -817,10 +731,8 @@ async function cmdDoctor(flags: Record<string, string | boolean>): Promise<void>
   process.stdout.write(
     `Node ${node.version} (zstdDecompressSync: ${node.zstdDecompressSync ? "available" : "unavailable"})\n` +
       `Shadow directory: ${shadow.path} (${shadowStatus})\n` +
-      `Magpie: ${magpie.url} (${magpie.reachable ? `HTTP ${magpie.httpStatus}` : "unreachable"})\n` +
-      `Models with pricing: ${pricedModels}\n` +
-      (model ? `Selected model: ${magpie.model} (${ratios ? "cache/input=" + ratios.cacheReadRatio +
-        ", output/input=" + ratios.outputPriceRatio : "no exact price match"})\n` : "") +
+      `Strategy: ${pricing.strategy}\n` +
+      (model ? `Selected model: ${pricing.model} (offline ${pricing.source}, USD per million: ${JSON.stringify(pricing.perMillionUSD)})\n` : "") +
       Object.entries(clients)
         .map(([client, { path, exists }]) => `${client}: ${path} (${exists ? "present" : "missing"})\n`)
         .join(""),
@@ -852,67 +764,6 @@ function cmdArchives(sub: "cleanup" | "list", flags: Record<string, string | boo
     console.log("Retention (days)", report.days, "| Expired ledgers", report.expiredLedgers,
       "| Reclaimable archives", report.reclaimableFiles, "| Bytes", report.reclaimableBytes);
     if (apply) console.log("Removed ledgers", report.removedLedgers, "| Archives", report.removedFiles, "| Bytes", report.removedBytes);
-  }
-}
-
-function cmdStats(flags: Record<string, string | boolean>): void {
-  const cfg = resolveConfig();
-  const store = new ShadowStore(cfg.shadowDir, cfg.shadowMaxBytes);
-  const stats = store.readStats();
-  const storage = store.cleanup();
-
-  if (flags.json) {
-    process.stdout.write(`${JSON.stringify({ stats, sessions: storage.activeLedgers + storage.expiredLedgers, storage }, null, 2)}\n`);
-    return;
-  }
-
-  const summary = summarizeStats(stats, "default");
-  const a = stats.activity;
-  const frequency = (n: number, rate: number | null) =>
-    rate === null ? "N/A" : `${formatCount(n)}/${formatCount(a.requests)} (${(rate * 100).toFixed(1)}%)`;
-  const hitRate =
-    stats.totalInputTokens > 0
-      ? `${((stats.totalCacheReadTokens / stats.totalInputTokens) * 100).toFixed(1)}%`
-      : "N/A";
-
-  process.stdout.write(
-    `Live Compact Stats (${cfg.shadowDir})\n` +
-      `  Requests       : ${formatCount(stats.totalRequests)} (${formatCount(stats.modifiedRequests)} modified)\n` +
-      `  New compaction : ${frequency(a.compactedRequests, a.triggerRate)} tracked requests\n` +
-      `  Auto recall    : ${frequency(a.recallRequests, a.recallRate)} tracked requests | Inserted tokens (est.): ${formatCount(a.recallTokens)}\n` +
-      `  New cuts       : ${formatCount(stats.totalNewCuts)} | Replayed cuts: ${formatCount(stats.totalReplayedCuts)}\n` +
-      `  Compression    : ${formatRate(summary.compressionRate)} (${formatCount(summary.measured.batches)} measured batches)\n` +
-      `  Saved tokens   : ${formatCount(stats.totalSavedTokens)}\n` +
-      `  Rewrite tokens : ${formatCount(stats.totalRewriteTokens)}\n` +
-      `  Compact time   : ${stats.totalCompactMs.toFixed(2)} ms\n` +
-      `  Upstream input : ${formatCount(stats.totalInputTokens)} | Cache read: ${formatCount(stats.totalCacheReadTokens)} (${hitRate})\n` +
-      "  Active ledgers : " + formatCount(storage.activeLedgers) + " | Expired: " + formatCount(storage.expiredLedgers) + "\n" +
-      "  Archive bytes  : " + formatCount(storage.bytes) + " / " + formatCount(storage.maxBytes) + " | Reclaimable: " + formatCount(storage.reclaimableBytes) + "\n",
-  );
-
-  if (storage.bytes >= storage.maxBytes * .8) console.log("Storage above 80%. Preview with live-compact cleanup.");
-  const d = stats.lastDecision;
-  if (d) {
-    const tokens = (value?: number) => value === undefined ? "-" : formatCount(value);
-    console.log("  Last decision  :", d.reason, "| Context:", tokens(d.total), "/", tokens(d.window), "| After:", tokens(d.after));
-    if (d.projected !== undefined) console.log("  Growth/round   :", tokens(d.growth), "| Projected:", tokens(d.projected),
-      "| Cooldown left:", d.cooldownRemaining, "| Prediction changed plan:", d.predictive);
-    if (d.keep !== undefined) console.log("  Keep rounds    :", d.keep, "| Protected tokens:", tokens(d.protectedTokens),
-      "| Eligible:", tokens(d.eligibleTokens), "| Target:", tokens(d.target), "| Planned savings:", tokens(d.plannedSavings));
-    if (d.cleanupPending) console.log("  Uncommitted archives remain. Preview with live-compact cleanup.");
-    if (d.recallTokens) console.log("  Recall tokens  :", tokens(d.recallTokens));
-  }
-  printModels(summary.models);
-  const agents = Object.entries(stats.byAgent);
-  if (agents.length > 0) {
-    process.stdout.write("\nBy Agent:\n");
-    for (const [name, b] of agents) {
-      const rate =
-        b.inputTokens > 0 ? `${((b.cacheReadTokens / b.inputTokens) * 100).toFixed(1)}%` : "N/A";
-      process.stdout.write(
-        `  - ${name}: reqs=${formatCount(b.requests)}, cuts=${formatCount(b.cuts)}, saved=${formatCount(b.savedTokens)}, cache=${rate}\n`,
-      );
-    }
   }
 }
 

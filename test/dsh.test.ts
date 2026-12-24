@@ -330,3 +330,231 @@ test("a second visible or unverifiable source disables exact checking and stale 
   assert.equal(engine.recheck("s1", [card, other, notice, pending], request), undefined);
   assert.equal(engine.recheck("s1", [card, pending], request), undefined);
 });
+
+test("a resumed short follow-up protects the warm prefix until the safety margin is exhausted", t => {
+  const {engine,messages,nodes} = setup(t, {engine:"cloud"});
+  const inspect=(total:number, task:string, priorInput:number)=>{
+    const diagnostics: import("../src/core/types.js").DecisionDiagnostics = {};
+    const cuts=engine.prepareBatch("resumed",route,messages,nodes,total,()=>300,{
+      contextWindow:65000,priorInput,priorOutput:120,pendingTask:task,diagnostics,
+      prices:{input:1,cached:.02,output:4},
+    });
+    return {cuts,diagnostics};
+  };
+  const deferred=inspect(60000,"check again",54000);
+  assert.equal(deferred.cuts.length,0);
+  assert.equal(deferred.diagnostics.reason,"cache-cost");
+  assert.ok(deferred.diagnostics.paybackSteps!>deferred.diagnostics.remainingSteps!);
+  assert.equal(inspect(60000,"最后一问。请确认",54000).diagnostics.remainingSteps,1);
+  assert.ok(inspect(64000,"check again",54000).cuts.length);
+  assert.ok(inspect(65000,"check again",54000).cuts.length);
+});
+
+test("only a stable direct reply can use the prior input to defer an apparent near-overflow", t=>{
+  const {engine,messages,nodes}=setup(t,{engine:"cloud"});
+  function plan(stableReply:boolean,total:number,priorInput:number) {
+    const diagnostics:import("../src/core/types.js").DecisionDiagnostics={pendingTokens:20};
+    const cuts=engine.prepareBatch("resume",route,messages,nodes,total,()=>300,{
+      contextWindow:56000,prices:{input:1,cached:.02,output:4},priorInput,priorOutput:100,
+      stableReply,pendingTask:"继续",diagnostics,
+    });
+    return {cuts,diagnostics};
+  }
+  assert.equal(plan(true,55400,46500).diagnostics.reason,"cache-cost");
+  assert.ok(plan(false,55400,46500).cuts.length);
+  assert.ok(plan(true,56000,46500).cuts.length);
+  assert.ok(plan(true,55400,100).cuts.length);
+});
+
+test("a warm urgent rewrite can preserve a later prefix only when the alternative clears pressure",t=>{
+  const {engine}=setup(t,{engine:"cloud",strategy:"balanced",chunkMax:20000});
+  const messages:Message[]=[],nodes:{seq:number;tokens:number;heuristicTokens:number}[]=[];
+  for(let i=0;i<14;i++) {
+    const id="read"+i;
+    messages.push({id,role:"assistant",source:{kind:"model"},content:[{type:"tool-call",name:"read",id,
+      arguments:JSON.stringify({file_path:"src/f"+i+".ts"})}]},
+      {id:id+"out",role:"tool",source:{kind:"tool"},toolCallId:id,content:[{type:"text",text:"source "+i}]});
+    nodes.push({seq:i*2+1,tokens:100,heuristicTokens:100},{seq:i*2+2,tokens:3900,heuristicTokens:3900});
+  }
+  // A protected diagnostic separates two spans. Starting before that gap
+  // would reprice the entire diagnostic even though it cannot be replaced.
+  messages[9]!.isError=true;
+  const plan=(priorInput:number)=>engine.prepareBatch("late",route,messages,nodes,55500,()=>200,{
+    pendingTask:"继续",contextWindow:56000,priorInput,prices:{input:1,cached:.02,output:4}});
+  const baseline=plan(0),warm=plan(55000);
+  assert.ok(baseline.length&&warm.length);
+  assert.ok(warm[0]!.shadowedSeqs[0]!>baseline[0]!.shadowedSeqs[0]!);
+  assert.ok(55500-warm.reduce((n,c)=>n+c.saved,0)<42000);
+  assert.ok(warm.every(c=>c.shadowedSeqs.every(n=>n<=18)));
+});
+
+test("balanced mode examines eligible starts past protected gaps and budgets before committing", t=>{
+  const {engine}=setup(t,{engine:"cloud",strategy:"balanced",chunkMax:22000});
+  const messages:Message[]=[],nodes:{seq:number;tokens:number;heuristicTokens:number}[]=[];
+  for(let i=0;i<16;i++){
+    const id="action"+i;
+    messages.push({id,role:"assistant",source:{kind:"model"},content:[{type:"tool-call",name:"read",id,
+      arguments:JSON.stringify({file_path:"lib/unit-"+i+".ts"})}]},
+      {id:id+"-out",role:"tool",source:{kind:"tool"},toolCallId:id,isError:i===7,
+        content:[{type:"text",text:i===7?"FAIL broken build":"fixture "+i}]});
+    nodes.push({seq:i*2+1,tokens:100,heuristicTokens:100},{seq:i*2+2,tokens:3900,heuristicTokens:3900});
+  }
+  const plan=(window:number)=>{
+    const diagnostics:import("../src/core/types.js").DecisionDiagnostics={};
+    const cuts=engine.prepareBatch("gap",route,messages,nodes,64000,()=>200,{priorInput:58000,priorOutput:30,
+      pendingTask:"continue",contextWindow:window,prices:{input:1,cached:.02,output:4},diagnostics});
+    return {cuts,diagnostics};
+  };
+  const later=plan(68000);
+  assert.equal(later.cuts.length,0);
+  assert.equal(later.diagnostics.reason,"cache-cost");
+  const mandatory=plan(64000);
+  assert.ok(mandatory.cuts.length>0);
+  assert.ok(mandatory.diagnostics.candidateStarts!>1&&mandatory.diagnostics.candidateStarts!<=7);
+  assert.equal(mandatory.diagnostics.capacityOverride,true);
+  assert.ok(mandatory.diagnostics.expectedNetTokens!<0);
+  assert.ok(mandatory.cuts.every(c=>c.shadowedSeqs.every(seq=>seq!==15&&seq!==16&&seq<=22)));
+  assert.ok(64000-mandatory.cuts.reduce((s,c)=>s+c.saved,0)<48000);
+});
+
+test("DSH uses post-cut room for common forecasts without moving the hard capacity boundary or changing prices",t=>{
+  const {engine,messages,nodes}=setup(t,{engine:"cloud",strategy:"balanced"});
+  const plan=(risk:number,task="继续")=>{
+    const diagnostics:import("../src/core/types.js").DecisionDiagnostics={pendingTokens:20};
+    const cuts=engine.prepareBatch("resume",route,messages,nodes,56000,()=>300,{
+      contextWindow:56000,prices:{input:1,cached:.02,output:4},priorInput:50000,priorOutput:100,
+      pendingTask:task,diagnostics,prefixRisk:risk,
+    });
+    return {cuts,diagnostics};
+  };
+  const hot=plan(0),cold=plan(.25);
+  assert.ok(hot.cuts.length&&cold.cuts.length);
+  assert.ok(hot.diagnostics.remainingSteps!>1);
+  assert.equal(hot.diagnostics.remainingSteps,cold.diagnostics.remainingSteps);
+  assert.equal(cold.diagnostics.cacheRatio,.02);
+  assert.equal(cold.diagnostics.prefixRisk,.25);
+  assert.ok(cold.diagnostics.expectedNetTokens!>hot.diagnostics.expectedNetTokens!);
+  assert.equal(plan(.25,"最终交付").diagnostics.remainingSteps,1);
+  assert.equal(plan(NaN).diagnostics.prefixRisk,undefined);
+  assert.equal(plan(-1).diagnostics.prefixRisk,undefined);
+});
+
+test("a transient miss cannot trigger a speculative cut on a warm follow-up",t=>{
+  const {engine,messages,nodes}=setup(t,{engine:"cloud",strategy:"balanced"});
+  const diagnostics:import("../src/core/types.js").DecisionDiagnostics={pendingTokens:12};
+  const cuts=engine.prepareBatch("resume",route,messages,nodes,60000,()=>300,{
+    contextWindow:65000,prices:{input:1,cached:.02,output:4},priorInput:54000,priorOutput:120,
+    pendingTask:"继续",diagnostics,prefixRisk:.25,
+  });
+  assert.equal(cuts.length,0);
+  assert.equal(diagnostics.reason,"cache-cost");
+  assert.equal(diagnostics.prefixRisk,.25);
+});
+
+test("strong reuse postpones an uneconomic near-capacity rewrite without waiving the hard limit",async t=>{
+  const {engine,messages,nodes}=setup(t,{engine:"cloud",strategy:"balanced"});
+  const {observePrefix,prefixRisk}=await import("../src/core/cost.js");
+  function plan(total:number,hot=true,spike=false){
+    let prefix;
+    for(const input of [53500,53600,53700,53800,53900,54000])
+      prefix=observePrefix(prefix,{input,cached:hot?input-120:0,model:route.model,provider:route.provider});
+    const diagnostics:import("../src/core/types.js").DecisionDiagnostics={pendingTokens:20};
+    const cuts=engine.prepareBatch("live",route,messages,nodes,total,()=>300,{
+      contextWindow:65000,priorInput:54000,priorOutput:spike?1300:100,prices:{input:1,cached:.02,output:4},
+      pendingTask:"继续",prefix,prefixRisk:prefixRisk(prefix),diagnostics,
+    });
+    return {cuts,diagnostics};
+  }
+  const hot=plan(63000);
+  assert.equal(hot.cuts.length,0);
+  assert.equal(hot.diagnostics.hotDeferred,true);
+  assert.equal(hot.diagnostics.remainingSteps,10);
+  assert.equal(hot.diagnostics.forecastGrowth,100);
+  assert.equal(hot.diagnostics.forecastReserve,1300);
+  assert.equal(hot.diagnostics.cacheRatio,.02);
+  assert.ok(hot.diagnostics.futureRatio!>.02);
+  assert.ok(plan(63000,false).cuts.length);
+  assert.ok(plan(63000,true,true).cuts.length);
+  assert.ok(plan(63700).cuts.length);
+  assert.ok(plan(65000).cuts.length);
+});
+
+test("a profitable forecast waits for the end of a hot tool chain, except at projected overflow",async t=>{
+  const {engine,messages,nodes}=setup(t,{engine:"cloud",strategy:"balanced"});
+  const {observePrefix,prefixRisk}=await import("../src/core/cost.js");
+  const append=(message:Message,tokens:number)=>{
+    messages.push(message);
+    nodes.push({seq:nodes.at(-1)!.seq+1,tokens,heuristicTokens:tokens});
+  };
+  append({role:"user",source:{kind:"user"},id:"inspect",content:[{type:"text",text:"Check modules"}]},60);
+  for(let i=0;i<5;i++){
+    const id="recent"+i;
+    append({role:"assistant",source:{kind:"model"},id,content:[{type:"tool-call",id,name:"read",
+      arguments:JSON.stringify({file_path:"part"+i+".ts"})}]},40);
+    append({role:"tool",source:{kind:"tool"},id:id+"out",toolCallId:id,content:[{type:"text",text:"source"}]},160);
+  }
+  let prefix:ReturnType<typeof observePrefix>;
+  for(let n=53600;n<=56000;n+=200)prefix=observePrefix(prefix,{input:n,cached:n-200,model:route.model,provider:route.provider});
+  function plan(total:number,pendingTask?:string,host=engine){
+    const diagnostics:import("../src/core/types.js").DecisionDiagnostics={};
+    const cuts=host.prepareBatch("tool-turn",route,messages,nodes,total,()=>300,{
+      contextWindow:65000,priorInput:56000,priorOutput:100,prices:{input:1,cached:.02,output:4},
+      pendingTask,prefix,prefixRisk:prefixRisk(prefix),diagnostics,
+    });
+    return {cuts,diagnostics};
+  }
+  const waiting=plan(58000);
+  assert.equal(waiting.diagnostics.predictive,true);
+  assert.ok(waiting.diagnostics.expectedNetTokens!>0);
+  assert.equal(waiting.diagnostics.hotDeferred,true);
+  assert.equal(waiting.cuts.length,0);
+  const next=plan(58000,"next question");
+  assert.equal(next.cuts.length,0);
+  assert.ok(next.diagnostics.fullMissPayback!>next.diagnostics.remainingSteps!);
+  assert.ok(next.diagnostics.paybackSteps!<next.diagnostics.remainingSteps!);
+  assert.equal(next.diagnostics.hotDeferred,true);
+  const auto=setup(t,{engine:"cloud",strategy:"auto"}).engine;
+  assert.equal(plan(58000,undefined,auto).cuts.length,0);
+  assert.ok(plan(58000,"next question",auto).cuts.length);
+  assert.ok(plan(64600).cuts.length);
+  // The same voluntary candidate is not sustainable after a checkpoint.
+  messages.unshift({id:"historic",role:"user",source:{kind:"compact-checkpoint"},
+    content:[{type:"text",text:"引用编号: dsh_test_01234567"}]});
+  nodes.unshift({seq:0,tokens:80,heuristicTokens:80});
+  for(const owner of [auto,engine]){
+    const repeated=plan(58000,"next question",owner);
+    assert.equal(repeated.diagnostics.repeatDeferred,true);
+    assert.equal(repeated.cuts.length,0);
+    assert.ok(plan(65000,undefined,owner).cuts.length);
+  }
+});
+
+test("conservative planner waits through cache recovery even with positive forecast and never blocks overflow",async t=>{
+  const {engine,messages,nodes}=setup(t,{engine:"cloud",strategy:"conservative"});
+  const {observePrefix,prefixRisk}=await import("../src/core/cost.js");
+  // Model a large eligible duplicate followed by five small pinned calls.
+  nodes[2]!.tokens=49000;
+  for(let i=4;i<nodes.length;i+=2)nodes[i]!.tokens=1700;
+  function plan(losses:number,recovered:number,total=60000){
+    let prefix;
+    for(const cached of [...Array(14).fill(53900),...Array(losses).fill(0),...Array(recovered).fill(53900)])
+      prefix=observePrefix(prefix,{input:54000,cached});
+    const diagnostics:import("../src/core/types.js").DecisionDiagnostics={pendingTokens:20};
+    const cuts=engine.prepareBatch("recover",route,messages,nodes,total,()=>300,{
+      contextWindow:65000,priorInput:54000,priorOutput:100,prices:{input:1,cached:.02,output:4},
+      pendingTask:"continue",prefix,prefixRisk:prefixRisk(prefix),diagnostics,
+    });
+    return {cuts,diagnostics};
+  }
+  assert.equal(plan(0,0).cuts.length,1);
+  for(const misses of [1,2]){
+    for(let hits=0;hits<=misses;hits++){
+      const {cuts,diagnostics}=plan(misses,hits);
+      assert.equal(cuts.length,0);
+      assert.equal(diagnostics.cautiousDeferred,true);
+      assert.ok(diagnostics.sustainedSteps!<=diagnostics.remainingSteps!);
+    }
+    assert.equal(plan(misses,misses+1).cuts.length,1);
+    assert.equal(plan(misses,0,65000).cuts.length,1);
+  }
+});

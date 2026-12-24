@@ -23,6 +23,15 @@ test("a local /live-compact command opens the shell overlay without chat", async
       createSnapshotStore: value => ({ getSnapshot: () => value, set(next) { value = next; } }),
     },
   };
+  const stats = { periods: [{ period: "7d", impact: {
+    netTokens: -20, newTokens: 80, extraRecallTokens: 100, observations: 1,
+    inputTokens: 900, cacheReadTokens: 600, outputTokens: 33,
+  }}], measured: { batches: 0 }, compressionRate: null, cacheReadRate: null, triggerRate: null,
+    savedTokens: 80, batches: 1, cards: 1, requests: 2 };
+  Object.assign(modules.react, {
+    useEffect() {}, useReducer: () => [0, () => {}],
+    useState: initial => [initial === null ? stats : initial, () => {}],
+  });
   const client = registration.factory(id => modules[id]);
   client.apply({
     on(event, callback) {
@@ -47,6 +56,13 @@ test("a local /live-compact command opens the shell overlay without chat", async
     },
   });
   assert.equal(typeof dashboard, "function");
+  const overview = dashboard().children.at(-1);
+  const visible = node => Array.isArray(node) ? node.map(visible).join("") :
+    typeof node === "object" && node ? visible(node.children) : String(node ?? "");
+  const textOfOverview = visible(overview.type(overview.props));
+  assert.match(textOfOverview, /最近 7 天 · 估算净增加20 tokens/);
+  assert.match(textOfOverview, /另行回填占用100/);
+  assert.match(textOfOverview, /输入 900（含缓存读取 600）/);
   assert.equal(render(), null);
   execute("blank", "compact", { kind: "success" });
   assert.equal(render(), null);

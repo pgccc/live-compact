@@ -206,7 +206,7 @@ it("reports doctor JSON and leaves shadow and client files untouched", (t) => {
   const args = ["doctor", "--model", "private-route/example"];
   const output = run([...args, "--json"]);
   const report = JSON.parse(output);
-  assert.equal(report.magpie.model, "example");
+  assert.equal(report.pricing.model, "example");
   assert.doesNotMatch(output, /private-route/);
   assert.doesNotMatch(run(args), /private-route/);
   assert.deepEqual(report.node, {
@@ -218,9 +218,10 @@ it("reports doctor JSON and leaves shadow and client files untouched", (t) => {
     path: shadowDir, exists: true, isDirectory: true,
     mode: posix ? "0755" : null, privateMode: posix ? false : null,
   });
-  assert.equal(report.magpie.url, `${magpieUrl}/v1/models`);
-  assert.equal(typeof report.magpie.reachable, "boolean");
-  assert.equal(report.magpie.reachable, Number.isInteger(report.magpie.httpStatus));
+  assert.equal(report.pricing.source, "unknown");
+  assert.equal(report.magpie, undefined);
+  assert.equal(report.pricing.strategy, "auto");
+  assert.equal(JSON.parse(run(["doctor", "--model", "gpt-5.4-mini", "--json"])).pricing.source, "builtin");
   assert.deepEqual(report.clients, {
     codex: { path: codexPath, exists: true },
     claude: { path: claudePath, exists: false },

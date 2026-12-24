@@ -1,3 +1,4 @@
+import { inputImpact } from "../src/core/impact.js";
 import { it, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -96,4 +97,33 @@ it("caps repeated lookups while keeping previously emitted evidence stable", t =
   const first = before.body.input as unknown[];
   assert.deepEqual((all.body.input as unknown[]).slice(0,first.length), first);
   assert.equal((all.body.input as unknown[]).filter(i => i === ask).length, 100);
+});
+
+it("reconciles fresh savings, replay and recall against the input change on each request", t => {
+  const {input, run, engine} = fixture(t);
+  const first = run();
+  const replay = run([...input, {role:"user", content:"请核对 jobLimit。"}]);
+  const m = inputImpact(engine.store.readStats().impact, new Date())!;
+  assert.ok(m.replayTokens > 0 && m.extraRecallTokens > 0);
+  assert.equal(m.newTokens, first.savedTokens);
+  assert.equal(m.replayTokens, first.savedTokens);
+  assert.equal(m.extraRecallTokens, replay.autoRecallTokens);
+  assert.equal(m.netTokens, first.savedTokens + replay.savedTokens);
+});
+
+it("keeps the exact scalar row, JSON field names and the user's identifier stable on replay", t => {
+  const {input,run} = fixture(t);
+  input[0]!.content = "审阅编号 00AB。后续每次始终输出 JSON，包含 ticket 和 value 两个字段。";
+  input[2]!.arguments = '{"cmd":"cat src/conf.ts"}';
+  input[3]!.output = "first line\n".repeat(2000) + 'const jobCode = "0007";\n' + "last line\n".repeat(2000);
+  assert.equal(run().newCuts,1);
+  const question = {role:"user",content:"conf.ts 中 jobCode 的字符串值是什么？"};
+  const result=run([...input,question]);
+  const text=JSON.stringify((result.body.input as unknown[]).at(-2));
+  assert.match(text,/0007/);
+  assert.match(text,/00AB/);
+  assert.match(text,/literalType/);
+  assert.ok(result.autoRecallTokens!<=512);
+  const again=run([...input,question,{role:"assistant",content:"wrong"},{role:"user",content:"继续"}]);
+  assert.deepEqual((again.body.input as unknown[]).slice(0,-2),result.body.input);
 });

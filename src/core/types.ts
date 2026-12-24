@@ -16,6 +16,7 @@ export interface CanonicalToolCall {
 }
 
 export interface CanonicalItem {
+  foldedLog?: boolean;
   hasAttachment?: boolean;
   /** Original index in the client wire array. */
   wireIndex: number;
@@ -116,7 +117,10 @@ export interface SessionLedger {
   cuts: CutRecord[];
 }
 
+export type Strategy = "auto" | "conservative" | "balanced" | "economy";
 export interface LiveCompactConfig {
+  strategy: Strategy;
+  modelPrices: import("./model-prices.js").PriceTable;
   continuity: boolean;
   predictive: boolean;
   contextWindow?: number;
@@ -187,6 +191,28 @@ export type DecisionDiagnostics = Partial<import("./continuity.js").ScheduleDiag
   pendingTokens?: number;
   inputMargin?: number;
   warmTokens?: number;
+  paybackSteps?: number | null;
+  preservedTokens?: number;
+  prefixRisk?: number;
+  recoveredPrefix?: boolean;
+  coldRate?: number;
+  coldReserve?: number;
+  sustainedSteps?: number | null;
+  cautiousDeferred?: boolean;
+  repeatDeferred?: boolean;
+  freshLog?: boolean;
+  encoding?: "focus"|"code"|"mixed"|"log"|"compiler"|"source"|"runs";
+  encodedRows?: number;
+  hotPrefix?: boolean;
+  hotDeferred?: boolean;
+  fullMissPayback?: number | null;
+  forecastReserve?: number;
+  forecastGrowth?: number;
+  futureRatio?: number;
+  candidateStarts?: number;
+  expectedNetTokens?: number;
+  capacityOverride?: boolean;
+  remainingSteps?: number;
   cacheRatio?: number;
   recallTokens?: number;
   after?: number;
@@ -225,6 +251,8 @@ export interface CompactOutcome {
 }
 
 export interface UsageObservation {
+  reportedUSD?: number;
+  estimatedUSD?: number;
   sessionKey: string;
   protocol: ProtocolKind;
   agent?: string;
@@ -236,6 +264,8 @@ export interface UsageObservation {
 }
 
 export interface GlobalStats {
+  impact?: import("./impact.js").ImpactHistory;
+  diagnostics?: import("./diagnostics.js").Diagnostics;
   history?: import("./history.js").History;
   /** Only new compaction batches with known model labels, excluding replays. */
   byModel: import("./history.js").ModelCounts;

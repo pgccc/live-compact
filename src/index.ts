@@ -1,4 +1,5 @@
 export { resolveConfig, DEFAULT_CONFIG } from "./core/config.js";
+export { completionReserve } from "./core/completion-reserve.js";
 export { LiveCompactEngine } from "./core/engine.js";
 export {
   buildCard,

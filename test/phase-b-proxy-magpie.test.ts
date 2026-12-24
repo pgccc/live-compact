@@ -324,3 +324,102 @@ it("records final Responses usage even when the client disconnects before SSE EO
     assert.equal(store.readStats().totalCacheReadTokens, 80);
   });
 });
+
+it("reports inspection failures by stage without changing encoded bytes or persisting input", async t => {
+  const seen: Array<[string | undefined, Buffer]> = [];
+  await withProxy(t, async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    seen.push([req.headers["content-encoding"], Buffer.concat(chunks)]);
+    res.end("ok");
+  }, async (proxy, origin) => {
+    const { gzipSync, brotliCompressSync, deflateSync, zstdCompressSync } = await import("node:zlib");
+    const send = async (data: Buffer, encoding: string, expected: string) => {
+      const r = await fetch(origin + "/v1/responses", {method: "POST", body: new Uint8Array(data),
+        headers: {"content-type":"application/json", "content-encoding": encoding}});
+      assert.equal(await r.text(), "ok");
+      assert.equal(r.headers.get("x-live-compact-status"), expected);
+      assert.deepEqual(seen.at(-1), [encoding, data]);
+    };
+    const valid = Buffer.from('{"input":[]}');
+    for (const [encoding, data] of [
+      ["gzip", gzipSync(valid)], ["br", brotliCompressSync(valid)],
+      ["deflate", deflateSync(valid)], ["zstd", zstdCompressSync(valid)],
+    ] as const) await send(data, encoding, "skipped:too-short");
+    await send(Buffer.from("secret"), "gzip", "inspection-failed:decode");
+    await send(gzipSync("secret"), "gzip", "inspection-failed:parse");
+    t.mock.method(proxy.engine, "processRequest", () => { throw Error("secret"); });
+    await send(gzipSync(valid), "gzip", "inspection-failed:engine");
+    const stats = proxy.engine.store.readStats();
+    assert.equal(stats.totalRequests, 7);
+    assert.doesNotMatch(JSON.stringify(stats), /secret/);
+    assert.deepEqual(Object.values(stats.diagnostics!)[0], {
+      "too-short": 4, "inspection-decode": 1, "inspection-parse": 1, "inspection-engine": 1,
+    });
+  });
+});
+
+it("forwards JSON before EOF and skips usage capture above the buffer limit", {timeout: 10000}, async t => {
+  let finish!: () => void;
+  const gate = new Promise<void>(resolve => { finish = resolve; });
+  const prefix = '{"usage":{"input_tokens":100},"data":"';
+  const rest = "x".repeat(5 * 1024 * 1024) + '"}';
+  await withProxy(t, async (req, res) => {
+    req.resume();
+    res.writeHead(200, {"content-type":"application/json"});
+    res.write(prefix);
+    await gate;
+    res.end(rest);
+  }, async (proxy, origin) => {
+    const release = setTimeout(finish, 3000);
+    try {
+      const r = await post(origin, "/v1/responses", {input: []});
+      const reader = r.body!.getReader();
+      const first = await reader.read();
+      assert.equal(new TextDecoder().decode(first.value), prefix);
+      finish();
+      const chunks = [];
+      for (;;) {
+        const next = await reader.read();
+        if (next.done) break;
+        chunks.push(next.value);
+      }
+      assert.equal(Buffer.concat(chunks).toString(), rest);
+      assert.equal(proxy.engine.store.readStats().totalInputTokens, 0);
+    } finally {
+      clearTimeout(release);
+      finish();
+    }
+  });
+});
+
+it("keeps forwarding and reports dropped statistics on a storage failure", async t => {
+  await withProxy(t, (req, res) => {
+    req.resume();
+    res.end("ok");
+  }, async (proxy, origin) => {
+    const warn = t.mock.method(console, "warn", () => {});
+    mkdirSync(join(proxy.engine.store.rootDir, "stats.json"));
+    const r = await post(origin, "/v1/responses", {input: []});
+    assert.equal(r.status, 200);
+    assert.equal(await r.text(), "ok");
+    assert.equal(warn.mock.callCount(), 1);
+    const health = await (await fetch(origin + "/_live_compact/health")).json() as {statsWriter: unknown};
+    assert.deepEqual(health.statsWriter, {pending: 0, dropped: 1});
+  });
+});
+
+it("discards oversized SSE lines only from usage capture and reads the next event", async t => {
+  const huge = 'data: {"usage":{"input_tokens":1234},"padding":"' + "a".repeat(5 * 1024 * 1024) + '"}\n\n';
+  const final = 'data: {"type":"response.completed","response":{"usage":{"input_tokens":7,"output_tokens":2}}}\n\n';
+  await withProxy(t, (req, res) => {
+    req.resume();
+    res.writeHead(200, {"content-type": "text/event-stream"});
+    res.write(huge);
+    res.end(final);
+  }, async (proxy, origin) => {
+    const r = await post(origin, "/v1/responses", {input: []});
+    assert.equal((await r.text()).length, huge.length + final.length);
+    assert.equal(proxy.engine.store.readStats().totalInputTokens, 7);
+  });
+});

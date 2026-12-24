@@ -13,7 +13,8 @@ import { createLiveCompactProxy } from "../dist/proxy/server.js";
 
 const model = process.env.LIVE_COMPACT_BENCH_MODEL?.trim();
 assert.ok(model, "Set LIVE_COMPACT_BENCH_MODEL to the exact model ID from the gateway catalog.");
-const upstream = "http://127.0.0.1:3425";
+const upstream = process.env.LIVE_COMPACT_BENCH_UPSTREAM?.replace(/\/+$/, "");
+assert.ok(upstream && new URL(upstream).origin === upstream, "Set LIVE_COMPACT_BENCH_UPSTREAM to a dedicated benchmark origin");
 const [project, arm, duration] = process.argv.slice(2);
 const adaptive = ["vue","d3"].includes(project);
 const work = duration === "work";
@@ -51,15 +52,11 @@ const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 const catalog = await (await fetch(upstream + "/v1/models")).json();
 const prices = catalog.data.find(m => m.id === model)?.pricing;
 assert.ok(prices, "No pricing found for LIVE_COMPACT_BENCH_MODEL.");
-if (work) {
+{
   for (const key of ["prompt", "input_cache_read", "completion"]) {
     assert.ok(prices[key] != null && String(prices[key]).trim() && Number.isFinite(+prices[key]) && +prices[key] >= 0);
   }
   assert.ok(+prices.prompt > 0 && +prices.input_cache_read <= +prices.prompt);
-} else {
-  assert.equal(+prices.prompt, 0.00000015);
-  assert.equal(+prices.input_cache_read, 0.000000003);
-  assert.equal(+prices.completion, 0.0000006);
 }
 const proxy = createLiveCompactProxy({ port: 0, upstream, compactOptions: adaptive ? { shadowDir, enabled } : {
   shadowDir, enabled, adaptive:false, engine: "cloud", cacheReadRatio: arm === "on" || long ? 0.02 : undefined,
@@ -95,7 +92,7 @@ approval_mode = "approve"
 ` : ""));
 const requests = [], turns = [];
 const save = () => writeFileSync(join(root, "result.json"),
-  JSON.stringify({ project, arm, id, hash, model, prices, requests, turns, duration, manifestHash, nativeCompactions, scores }, null, 2));
+  JSON.stringify({ project, arm, strategy: proxy.engine.config.strategy, id, hash, model, prices, requests, turns, duration, manifestHash, nativeCompactions, scores }, null, 2));
 let turn = 0;
 const processRequest = proxy.engine.processRequest.bind(proxy.engine);
 const evidence = (items) => probes.map(p => items.some(it => JSON.stringify(it).includes(JSON.stringify(p).slice(1,-1))));

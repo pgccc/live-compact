@@ -81,3 +81,9 @@ test("file-scoped logs identify only the command basename, never a path mentione
   assert.doesNotMatch(fallback.text, /日志文件/);
   assert.match(fallback.text, /与编号字段/);
 });
+
+test("conflicting log IDs carry an ambiguity warning and never get a verified answer", () => {
+  const note = host(query,[line, line.replace("A2","B3")])!;
+  assert.match(note.text,/不能据此认定唯一编号/);
+  assert.equal(note.exact,undefined);
+});

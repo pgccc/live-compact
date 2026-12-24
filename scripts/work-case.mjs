@@ -62,15 +62,33 @@ export function workMetrics({ turns, requests, prices, nativeCompactions, scores
     }
   }
   let cost = 0, cuts = 0, evidenceTokens = 0;
+  const tokens = { uncached: 0, cached: 0, output: 0 };
   for (const r of requests) {
     assert.ok(r.input >= r.cached && r.cached >= 0 && r.output >= 0 && r.write === 0);
     cost += (r.input - r.cached) * prices.prompt + r.cached * prices.input_cache_read + r.output * prices.completion;
+    tokens.uncached += r.input - r.cached;
+    tokens.cached += r.cached;
+    tokens.output += r.output;
     cuts += r.newCuts;
     evidenceTokens += r.evidenceTokens;
   }
   assert.ok(Number.isFinite(cost));
   const recalls = turns.flatMap(t => t.recalls);
-  return { scores, readCalls, repeatedReads, failedCalls, repeatedFailures,
+  const costUSD = { uncached: tokens.uncached * prices.prompt, cached: tokens.cached * prices.input_cache_read,
+    output: tokens.output * prices.completion };
+  return { tokens, costUSD, scores, readCalls, repeatedReads, failedCalls, repeatedFailures,
     recallCalls: recalls.length, successfulRecalls: recalls.filter(Boolean).length,
     nativeCompactions, requests: requests.length, cuts, evidenceTokens, estimatedUSD: cost };
+}
+
+/** Positive values mean lower spend. Keep an observed delta separate from attribution. */
+export function compareWork(off, auto) {
+  const differenceUSD = off.estimatedUSD - auto.estimatedUSD;
+  const comparable = off.scores.length > 0 && off.scores.length === auto.scores.length &&
+    [...off.scores, ...auto.scores].every(score => score.done);
+  const exercised = auto.cuts > 0;
+  const byComponentUSD = Object.fromEntries(Object.keys(off.costUSD).map(k => [k, off.costUSD[k] - auto.costUSD[k]]));
+  return { exercised, comparable, differenceUSD, byComponentUSD,
+    estimatedSavingsUSD: exercised && comparable ? differenceUSD : null,
+    costChange: off.estimatedUSD ? -differenceUSD / off.estimatedUSD : null };
 }

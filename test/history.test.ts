@@ -103,7 +103,9 @@ test("status selects a period in both JSON and human output", t => {
     fileURLToPath(new URL("../src/cli.js", import.meta.url)), "status", ...args,
   ], { env: { ...process.env, DSH_HOME: root, LIVE_COMPACT_DIR: root }, encoding: "utf8", stdio: "pipe" });
   assert.match(run(), /Today.*1,234[\s\S]*Last 7 days.*1,234[\s\S]*Last 30 days.*1,234/);
+  store.recordRequestStats({ modified: false, newCuts: 0, replayedCuts: 0, savedTokens: 0, decision: {reason: "cooldown"} });
   const week = run("--period", "7d");
+  assert.match(week, /No new cuts \(7d\): cooldown=1/);
   assert.match(week, /Last 7 days\s+1 batch\s+1,234 saved tokens/);
   assert.doesNotMatch(week, /Last 30 days|private-route/);
   assert.match(week, /By model \(7d\)\s+test-model\s+1 batch\s+1,234 saved tokens/);
@@ -116,6 +118,7 @@ test("status selects a period in both JSON and human output", t => {
   assert.match(run("--period", "7d"), /Last 7 days\s+2 batches\s+6\.74M saved tokens/);
   const exact = JSON.parse(run("--json")).compression[0].stats;
   assert.equal(exact.savedTokens, 6739001);
+  assert.deepEqual(exact.diagnostics, {period: "7d", skipped: {cooldown: 1}, failures: {}});
   assert.equal(exact.periods[1].savedTokens, 6739001);
   assert.throws(() => run("--period", "14d"), /Expected --period/);
 });

@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it } from "node:test";
 import { AdaptiveCosts } from "../src/core/cost.js";
-import { parseCatalog } from "../src/proxy/prices.js";
+import { inputImpact } from "../src/core/impact.js";
+import { parseCatalog, responseCharge, responseCostUSD } from "../src/proxy/prices.js";
 import { createLiveCompactProxy } from "../src/proxy/server.js";
 
 const prices = {input:0.15, cached:0.003, output:0.6};
@@ -61,7 +62,10 @@ it("discovers gateway prices without user headers and adapts to actual completed
   const address=gateway.address();
   assert.ok(address && typeof address!=="string");
   const shadowDir=mkdtempSync(join(tmpdir(),"adaptive-"));
-  const proxy=createLiveCompactProxy({port:0,upstream:"http://127.0.0.1:"+address.port,compactOptions:{continuity:false,engine:"cloud",shadowDir}});
+  const send = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", (url: string, init?: RequestInit) =>
+    send(String(url).replace("https://fixture.invalid", "http://127.0.0.1:"+address.port), init));
+  const proxy=createLiveCompactProxy({port:0,upstream:"https://fixture.invalid",compactOptions:{continuity:false,engine:"cloud",shadowDir}});
   const {port}=await proxy.listen();
   t.after(async()=>{await proxy.close();gateway.close();rmSync(shadowDir,{recursive:true,force:true});});
   const input:unknown[]=[{role:"user",content:"read"}];
@@ -83,6 +87,10 @@ it("discovers gateway prices without user headers and adapts to actual completed
     const record = JSON.parse(readFileSync(join(shadowDir, file), "utf8"));
     assert.equal(record.model, "example");
   }
+  const impact = inputImpact(proxy.engine.store.readStats().impact, new Date())!;
+  assert.equal(impact.observations, 9);
+  assert.equal(impact.priced, 8);
+  assert.equal(impact.estimatedSpendUSD, 8 * (100 * prices.input + 23900 * prices.cached + 120 * prices.output));
   assert.equal(queries,1);
   assert.equal(leaked,false);
 });
@@ -124,11 +132,56 @@ it("rejects catalog redirects and shares one in-flight request per gateway", asy
   t.after(()=>{server.closeAllConnections();server.close();});
   const addr = server.address();
   assert.ok(addr && typeof addr==="object");
-  const base = "http://127.0.0.1:"+addr.port;
+  const base = "https://fixture.invalid";
+  const send = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", (url: string, init?: RequestInit) =>
+    send(String(url).replace(base, "http://127.0.0.1:"+addr.port), init));
   assert.deepEqual(await Promise.all([
     catalog.lookup(base+"/backend-api/codex/responses?debug=1",model),
     catalog.lookup(base+"/v1/responses",model),
   ]), [null,null]);
   assert.equal(calls,1);
   assert.equal(redirected,false);
+});
+
+it("prices only reported Responses usage with compatible model and cache counts", () => {
+  const usage = {input_tokens:10, output_tokens:2, input_tokens_details:{cached_tokens:8}};
+  assert.equal(responseCostUSD({response:{model,usage}}, model, prices), 2*.15 + 8*.003 + 2*.6);
+  assert.equal(responseCostUSD({model:"other",usage}, model, prices), undefined);
+  assert.equal(responseCostUSD({usage:{...usage,cache_write_input_tokens:2}}, model, prices), undefined);
+  assert.equal(responseCostUSD({usage:{...usage,input_tokens_details:{}}}, model, prices), undefined);
+  assert.equal(responseCostUSD({usage:{...usage,input_tokens:7}}, model, prices), undefined);
+  assert.equal(responseCostUSD({usage}, model, null), undefined);
+});
+
+it("keeps reported USD separate from gateway catalog estimates, including free responses", () => {
+  const usage = { input_tokens:100, input_tokens_details:{cached_tokens:0}, output_tokens:10 };
+  const quote = {input:1.5e-7,cached:3e-9,output:6e-7};
+  assert.deepEqual(responseCharge({response:{usage:{...usage, cost_usd:0.00001}}}, model, quote), {reportedUSD:0.00001});
+  assert.deepEqual(responseCharge({usage:{...usage,cost_usd:0}}, model, quote), {reportedUSD:0});
+  assert.ok(Math.abs(responseCharge({usage}, model, quote).estimatedUSD! - 0.000021) < 1e-12);
+});
+
+it("a stable hot prefix defers a short follow-up but a near-overflow can still cut",async t=>{
+  const {LiveCompactEngine} = await import("../src/core/engine.js");
+  const dir=mkdtempSync(join(tmpdir(),"lc-prefix-"));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const engine=new LiveCompactEngine({shadowDir:dir,engine:"cloud",adaptive:true,autoRecall:false},{});
+  const meta={protocol:"responses" as const,agent:"codex",model,prices,sessionHint:"fixture"};
+  const input:unknown[]=[{role:"user",content:"inspect files"}];
+  for (let i=0;i<16;i++) input.push(
+    {type:"function_call",call_id:String(i),name:"read",arguments:JSON.stringify({path:"file"+i+".ts"})},
+    {type:"function_call_output",call_id:String(i),output:("data line "+i+"\n").repeat(1200)});
+  const first=engine.processRequest({model,input},{...meta,contextWindow:1_000_000});
+  assert.equal(first.newCuts,0);
+  const total=first.totalTokensBefore;
+  for(let i=0;i<9;i++) engine.recordUsage({protocol:"responses",model,sessionKey:first.sessionKey,
+    inputTokens:total,cacheReadTokens:total-100,outputTokens:50});
+  const follow=[...input,{role:"user",content:"最后一问。简要说明结论。"}];
+  const deferred=engine.processRequest({model,input:follow},{...meta,contextWindow:Math.floor(total/.90)});
+  assert.equal(deferred.decision?.remainingSteps,1);
+  assert.equal(deferred.decision?.reason,"cache-cost");
+  assert.equal(deferred.newCuts,0);
+  const urgent=engine.processRequest({model,input:follow},{...meta,contextWindow:Math.floor(total/.98)});
+  assert.ok(urgent.newCuts>0);
 });

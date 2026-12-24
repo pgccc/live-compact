@@ -9,7 +9,7 @@ const digest = text => createHash("sha256").update(text).digest("hex");
 
 export async function runSession({ p, round, arm, engine, estimateTextTokens, shadowDir, model, data, seed, abc = false }, answer) {
   const sid = `final${round}-${p}-${arm}`;
-  const route = { provider: "magpie", model: model.id };
+  const route = { provider: "benchmark", model: model.id };
   // In ABC, A only shares the host meter. It must never plan, recall or observe.
   const compact = abc && arm === "A" ? undefined : new engine.DshCompact({ shadowDir });
   const postCut = !!data.batches;

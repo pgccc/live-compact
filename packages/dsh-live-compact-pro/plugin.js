@@ -1,3 +1,7 @@
+import { buildEvidence, linkedBuildEvidence } from "../../src/core/build-evidence.ts";
+import { observePrefix, prefixRisk, restorePrefix } from "../../src/core/cost.ts";
+import { RollbackAllowance,rollbackLimit,simulationLimit } from "../../src/core/rollback-budget.ts";
+import { workProgress,emptyCompletion,resumeWork,verificationReserve } from "../../src/core/work-progress.ts";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { homedir } from "node:os";
@@ -5,7 +9,7 @@ import z from "@deepseek-ai/schemastery";
 import { createUserMessage } from "@deepseek-ai/dsh-llm";
 import { compactCheckpointSource, toolPairingBalancedBefore, toolPairingBalancedAfter } from "@deepseek-ai/dsh-compaction";
 import { defineTool } from "@deepseek-ai/dsh-tools";
-import { GatewayPrices } from "../../src/proxy/prices.ts";
+import { missedContract, stateDelivery, transitionDelivery,bindingDelivery,snapshotDelivery } from "../../src/core/delivery.ts";
 import { periodLabels } from "./periods.js";
 import { formatCount, formatRate, summarizeStats } from "../../src/core/statistics.ts";
 import { DEFAULT_CONFIG } from "../../src/core/config.ts";
@@ -17,6 +21,13 @@ import { exactLookup } from "../../src/core/auto-recall.ts";
 export const name = "dsh-live-compact-pro";
 export const inject = ["tools", "commands", "tokenMeter"];
 export const Config = z.object({
+  workReminders: z.boolean().default(true),
+  resumeEmptyWork: z.boolean().default(false),
+  verificationAfterTools: z.number().step(1).min(1).max(60),
+  simulationOutputLimit: z.number().step(1).min(256).max(16384),
+  rollbackOutputLimit: z.number().step(1).min(256).max(16384),
+  strategy: z.union(["auto", "conservative", "balanced", "economy"]).default("auto"),
+  modelPrices: z.dict(z.object({input:z.number().required(), cached:z.number().required(), output:z.number().required()})),
   contextWindow: z.number().step(1).min(1000),
   cooldownSteps: z.number().step(1).min(1).default(DEFAULT_CONFIG.cooldownSteps),
   batchMinSavings: z.number().step(1).min(1).default(DEFAULT_CONFIG.batchMinSavings),
@@ -156,6 +167,22 @@ function describeDecision(d) {
       "，计划释放 " + tokens(d.plannedSavings ?? 0) + " tokens。"] : []),
     ...(d.recallTokens ? ["按任务补回约 " + tokens(d.recallTokens) + " tokens。"] : []),
     ...(d.cacheRatio !== undefined ? ["缓存读取单价为普通输入的 " + (100 * d.cacheRatio).toFixed(2) + "%。"] : []),
+    ...(d.freshLog ? ["本步在首次发送前折叠新工具结果，保留原工具调用和已有前缀。"] : []),
+    ...(d.repeatDeferred ? ["已有压缩记录，本次重写预计持续收益不足，继续沿用当前前缀。"] : []),
+    ...(d.recoveredPrefix ? ["单次零命中后已连续恢复，保留冷缓存风险记录。"] : []),
+    ...(d.cautiousDeferred ? ["保守模式暂缓改写，缺少回本依据或预计持续收益不足。"] : []),
+    ...(d.sustainedSteps !== undefined ? [d.sustainedSteps===null?"当前估计下无法持续回本。":
+      "计入再次冷启动风险后，预计持续回本需要 " + d.sustainedSteps + " 次请求，预留约 " + tokens(d.coldReserve) + " 个普通输入 tokens 的费用。"] : []),
+    ...(d.hotDeferred ? ["保留热缓存，本轮预留 " + tokens(d.forecastReserve) + " tokens 后仍有空间，暂缓改写。"] : []),
+    ...(d.forecastGrowth ? ["预计每步增长 " + tokens(d.forecastGrowth) + " tokens，后续输入估算成本为普通输入的 " + (100*d.futureRatio).toFixed(2) + "%。"] : []),
+    ...(d.prefixRisk !== undefined ? ["按近期用量估计，约 " + (d.prefixRisk*100).toFixed(2) + "% 的旧前缀可能未命中。"] : []),
+    ...(d.candidateStarts ? ["评估 " + d.candidateStarts + " 个切点，预计保留前缀 " + tokens(d.preservedTokens) + " tokens。"] : []),
+    ...(d.capacityOverride && d.reason === "compacted" ? ["窗口余量不足，本次压缩优先释放空间，预计无法在观察期内回本。"] : []),
+    ...(d.remainingSteps ? ["按接下来 " + d.remainingSteps + " 次请求估算，" +
+      (d.paybackSteps == null ? "当前价格下无法回本。" : "需 " + d.paybackSteps + " 次请求才有净收益。")] : []),
+    ...(d.fullMissPayback !== undefined ? [d.fullMissPayback===null ?
+      "若改写后保留前缀完全未命中，预计无法回本。" :
+      "若改写后保留前缀完全未命中，预计需 " + d.fullMissPayback + " 次请求才能回本。"] : []),
     ...(d.warmTokens ? ["改写可能影响约 " + tokens(d.warmTokens) + " tokens 的缓存。"] : []),
   ];
 }
@@ -167,18 +194,22 @@ function shadowPrice({ shadowedSeqs, shadowedTokenCount }) {
 
 // Desktop groups checkpoints by compactionId. Only the individual ranges may
 // arm a replacement price, since gaps between them stay on the surface.
-function commitBatch(session, turn, signal, cuts, committed) {
+function commitBatch(session, turn, signal, cuts, committed, fresh) {
   const compactionId = randomUUID();
   const entries = cuts.map(cut => {
     const price = shadowPrice(cut);
     const { start, end } = price.shadowedRange;
+    if (fresh) {
+      if (cuts.length!==1 || start!==end || start!==fresh.seq) throw new Error("Stale result");
+      return {cut,price,message:fresh.message};
+    }
     if (!toolPairingBalancedBefore(session, start) || !toolPairingBalancedAfter(session, end)) {
       throw new Error("Unbalanced DSH tool range");
     }
     return { cut, price, message: checkpoint(compactionId, cut.text) };
   });
   const lifecycle = { compactionId, turn };
-  const metadata = { compactionId, provider: name, model: cuts[0].highWater ? "local-extract-high" : "local-extract" };
+  const metadata = { compactionId, provider: name, model: fresh ? "local-status" : cuts[0].highWater ? "local-extract-high" : "local-extract" };
   const opened = session.append("compaction/start", lifecycle);
   let complete = false;
   try {
@@ -199,7 +230,8 @@ function commitBatch(session, turn, signal, cuts, committed) {
       const meter = last
         ? session.append("compaction/summary", { ...metadata, ...price, summary })
         : session.append("compaction/prune", price);
-      session.append("user/message", message, {
+      const replacement=fresh ? {...fresh.data,message} : message;
+      session.append(fresh?"tool/result":"user/message", replacement, {
         surfaceOp: { op: "replace", startSeq: start, endSeq: end },
         sourceEventSeqs: [opened.seq, meter.seq, ...cut.shadowedSeqs],
       });
@@ -209,6 +241,17 @@ function commitBatch(session, turn, signal, cuts, committed) {
   } finally {
     session.append("compaction/end", complete ? lifecycle : { ...lifecycle, error: "Live Compact commit failed" });
   }
+}
+
+function usageAnchor(data) {
+  const usage = data?.usage;
+  const source = data?.message?.source;
+  if (!usage || !source || !Number.isSafeInteger(usage.inputTokens) || !Number.isSafeInteger(usage.outputTokens)) return;
+  const input = usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
+  if (Number.isSafeInteger(input) && input > 0 && usage.outputTokens >= 0)
+    return { input, cached:usage.cacheReadTokens, output:usage.outputTokens, provider:source.provider, model:source.model,
+      replyId: !data.interrupted && !data.message.isError &&
+        data.message.content.every(b=>b.type==="text" || b.type==="reasoning") ? data.message.id : undefined };
 }
 
 export function apply(ctx, config) {
@@ -230,7 +273,28 @@ export function apply(ctx, config) {
       },
     });
   });
-  const catalog = new GatewayPrices();
+  const requestLimits=new WeakMap();
+  const allowance=new RollbackAllowance();
+  const empty=new WeakMap();
+  const resumed=new WeakMap();
+  if(config.rollbackOutputLimit||config.simulationOutputLimit)ctx.on("agent/request",async({agent,turn,step,signal},next)=>{
+    const proposal=await next();
+    if(signal.aborted)return proposal;
+    const expected=requestLimits.get(agent.session);
+    return allowance.apply(agent.session,proposal,expected?.turn===turn&&expected?.step===step?expected.limit:undefined);
+  });
+  if(config.resumeEmptyWork)ctx.on("agent/turn-stopping",({agent,turn,signal})=>{
+    const session=agent.session,candidate=empty.get(session);
+    empty.delete(session);
+    if(!candidate||candidate.turn!==turn||signal.aborted||agent.inbox?.hasPending||
+       busy.has(session)||resumed.get(session)===turn||typeof agent.inject!=="function")return;
+    const hint=resumeWork(session.deriveMessages(),candidate.id);
+    if(!hint)return;
+    resumed.set(session,turn);
+    agent.inject(createUserMessage({source:{kind:"live-compact-resume",form:"notice",questionId:hint.questionId,
+      summary:"Live Compact 中断恢复"},content:[{type:"text",text:hint.text}]}));
+  });
+  const freshResults = new WeakMap();
   const cutSinceReply = new WeakSet();
   const busy = new WeakSet();
   const states = new WeakMap();
@@ -239,15 +303,27 @@ export function apply(ctx, config) {
   const checks = new EvidenceChecks();
   const decisions = new WeakMap();
   ctx.on("session/event", (session, event) => {
+    if(event.type==="tool/result"&&event.surfaceOp==="append"){
+      freshResults.set(session,{seq:event.seq,turn:event.data.turn,data:event.data,id:event.data.message.id});
+    }else if(event.type==="assistant/message"||event.type==="compaction/start")freshResults.delete(session);
     const warning = checks.observe(session, event);
     if (warning) ctx.logger.warn(warning);
     if (event.type === "compaction/start") busy.add(session);
     if (event.type === "compaction/end") busy.delete(session);
     if (event.type === "compaction/summary" && event.data.provider !== name) states.delete(session);
+    if(event.type==="turn/end"||event.type==="turn/start")empty.delete(session);
     if (event.type !== "assistant/message") return;
+    empty.delete(session);
+    if(config.resumeEmptyWork&&emptyCompletion(event.data)){
+      empty.set(session,{turn:event.data.turn,id:event.data.message.id});
+    }
     const state = states.get(session);
-    if (state) state.elapsed++;
     const cut = cutSinceReply.delete(session);
+    if (state) {
+      state.elapsed++;
+      state.previous = usageAnchor(event.data);
+      state.prefix = observePrefix(state.prefix, state.previous, cut);
+    }
     if (event.data.usage) compact.observe(session.id, event.data.message.source, event.data.usage, cut);
   });
 
@@ -256,6 +332,8 @@ export function apply(ctx, config) {
     const { session } = agent;
     if (decision.kind !== "enter" || signal.aborted || busy.has(session)) return decision;
     if (!ctx.tools.get("live_compact_recall", agent)) return decision;
+    const latest=freshResults.get(session);
+    freshResults.delete(session);
     const committed = [];
     const activity = {};
     const diagnostics = {};
@@ -273,10 +351,28 @@ export function apply(ctx, config) {
       // On the first request after a model switch, wait for the route's own capacity.
       let state = states.get(session);
       let beforeCommit;
+      let formatLimit = contextWindow ? contextWindow * .95 : 0;
       const pendingIndex = decision.messages?.findLastIndex(m => m.source?.kind === "user") ?? -1;
       const pending = decision.messages?.[pendingIndex];
       const pendingTask = Array.isArray(pending?.content)
         ? pending.content.filter(b => b.type === "text").map(b => b.text).join("\n") : undefined;
+      if(config.rollbackOutputLimit||config.simulationOutputLimit){
+        const prior=requestLimits.get(session);
+        const explicit=rollbackLimit(pendingTask??"",config.rollbackOutputLimit);
+        let limit=explicit??simulationLimit(pendingTask??"",config.simulationOutputLimit);
+        // A read can be the first step of a nested simulation. Carry the
+        // opt-in ceiling through paired reads only, never across turns.
+        if(!decision.messages.length&&latest?.turn===turn&&latest.seq===nodes.at(-1)?.seq&&
+            prior?.simulation&&prior.turn===turn&&prior.step+1===step){
+          const history=session.deriveMessages(),result=history.at(-1),call=history.at(-2);
+          const tools=call?.content.filter(b=>b.type==="tool-call")??[];
+          if(result?.role==="tool"&&!result.isError&&result.id===latest.id&&
+              call?.role==="assistant"&&tools.length===1&&tools[0].name==="read"&&
+              tools[0].id&&tools[0].id===result.toolCallId)limit=prior.limit;
+        }
+        if(limit)requestLimits.set(session,{turn,step,limit,simulation:!explicit});
+        else requestLimits.delete(session);
+      }
       const modelWindow = compact.config.adaptive;
       if (!contextWindow) Object.assign(diagnostics, { total: totalTokens, reason: "unknown-window" });
       else if (!maySchedule(compact.config, totalTokens, contextWindow, modelWindow)) {
@@ -294,25 +390,76 @@ export function apply(ctx, config) {
             && e.data.source?.kind === "compact-checkpoint").map(e => e.data.source.compactionId));
           const summary = events.findLast(e => e.type === "compaction/summary" &&
             e.data.provider === name && visibleIds.has(e.data.compactionId));
+          // A fresh tool-result replacement has not invalidated any paid
+          // prefix. Exclude only those matched lifecycle events on resume.
+          const folds = new Set(events.filter(e=>e.type==="compaction/summary"&&
+            e.data.provider===name&&e.data.model==="local-status").map(e=>e.data.compactionId));
+          const history=folds.size?events.filter(e=>e.type!=="compaction/end"||!folds.has(e.data.compactionId)):events;
+          const previousReply = history.findLast(e => e.type === "assistant/message" || e.type === "compaction/end");
+          // Rebuild a bounded, session-local estimate across headless resumes.
+          // Replaying counters must never book the same usage a second time.
+          const prefix = restorePrefix(history, event => usageAnchor(event.data), compact.config.strategy==="conservative");
           state = {
+            prefix,
+            previous: previousReply?.type === "assistant/message" ? usageAnchor(previousReply.data) : undefined,
             elapsed: summary ? events.filter(e => e.seq > summary.seq && e.type === "assistant/message").length : Infinity,
             highWater: summary?.data.model === "local-extract-high",
           };
           states.set(session, state);
         }
         // Reprice follow-up questions after a high-water batch until emergency pressure.
-        const priceLimit = state.highWater && pendingTask ? .85 : .75;
+        const anchor = sameRoute && meter.baseline?.kind === "usage" ? meter.baseline : undefined;
+        const recent = sameRoute && state.previous?.provider === modelSelection.provider &&
+          state.previous?.model === modelSelection.model ? state.previous : undefined;
+        const priorOutput = recent?.output ?? anchor?.usage?.outputTokens;
+        const priorInput = recent?.input ?? (anchor && Number.isSafeInteger(priorOutput) && priorOutput >= 0
+          ? anchor.tokens - priorOutput : undefined);
+        const priceLimit = priorInput ? Infinity : state.highWater && pendingTask ? .85 : .75;
         const prices = modelWindow && compact.config.cacheReadRatio === undefined && totalTokens < contextWindow * priceLimit
-          ? await catalog.magpie(modelSelection) : null;
+          ? compact.price(modelSelection) : null;
         if (busy.has(session) || session.seq !== logRevision || signal.aborted) return decision;
         const messages = alignDshMessages(session.deriveMessages(), nodes, session.surface);
-        const cuts = compact.prepareBatch(session.id, modelSelection, messages, nodes, totalTokens,
+        const stableReply = !!recent?.replyId && meter.baseline?.kind === "estimated" &&
+          messages.at(-1)?.id === recent.replyId && decision.messages?.length === 1;
+        if (stableReply && priorInput >= totalTokens * .8 &&
+            priorInput + priorOutput + 1.5 * pendingTokens + 256 < formatLimit) {
+          formatLimit = contextWindow;
+        }
+        let fresh,tail,retryLayout;
+        const result=messages.at(-1);
+        if(latest && nodes.length>=2 && latest.turn===turn && !decision.messages.length && latest.seq===nodes.at(-1)?.seq &&
+            result?.role==="tool" && latest.id===result.id && !result.isError &&
+            toolPairingBalancedBefore(session,nodes.at(-2)?.seq) && toolPairingBalancedAfter(session,latest.seq)) {
+          const make=text=>({...result,content:[{type:"text",text}]});
+          retryLayout=(fallback=false)=>compact.prepareStatus(session.id,messages,nodes,totalTokens,contextWindow,
+            text=>ctx.tokenMeter.estimateMessage(make(text)),fallback);
+          tail=retryLayout();
+        }
+        let cuts=tail?[tail]:compact.prepareBatch(session.id, modelSelection, messages, nodes, totalTokens,
           text => ctx.tokenMeter.estimateMessage(checkpoint("estimate", text)),
-          { ...state, contextWindow, pendingTask, diagnostics, growthScale, prices });
+          { ...state, contextWindow, pendingTask, diagnostics, growthScale, prices, priorInput, priorOutput, stableReply,
+            prefix:recent ? state.prefix : undefined, prefixRisk:recent ? prefixRisk(state.prefix) : undefined });
+        // Preserve priority for emergency history cleanup. When it cannot
+        // run, still remove reversible read framing from the unpaid suffix.
+        if(!cuts.length && retryLayout && totalTokens>=contextWindow && compact.config.strategy==="conservative"){
+          tail=retryLayout(true);
+          if(tail){
+            cuts=[tail];
+            for(const k of ["cautiousDeferred","repeatDeferred","hotDeferred","capacityOverride","coldReserve","fullMissPayback","preservedTokens"])
+              delete diagnostics[k];
+          }
+        }
+        if(tail){
+            const make=text=>({...result,content:[{type:"text",text}]});
+            fresh={...latest,message:make(tail.text)};
+            Object.assign(diagnostics,{strategy:compact.config.strategy,total:totalTokens,window:contextWindow,
+              freshLog:true,encoding:tail.encoding,encodedRows:tail.encodedRows,plannedSavings:tail.saved,warmTokens:0,paybackSteps:1,remainingSteps:1,
+              sustainedSteps:1,expectedNetTokens:tail.saved});
+        }
         if (session.seq !== logRevision || signal.aborted || busy.has(session)) return decision;
         if (cuts.length) {
           try {
-            commitBatch(session, turn, signal, cuts, committed);
+            commitBatch(session, turn, signal, cuts, committed, fresh);
             // Cuts replace only tool rounds, never previous checkpoints. Search
             // the old cards if this batch supplied no evidence for the question.
             beforeCommit = messages;
@@ -324,9 +471,11 @@ export function apply(ctx, config) {
             diagnostics.recallTokens = committed.reduce((sum, cut) => sum + cut.recallTokens, 0);
             savedTokens = committed.reduce((sum, cut) => sum + cut.saved, 0);
           }
-          state.elapsed = 0;
-          state.highWater = committed[0].highWater;
-          cutSinceReply.add(session);
+          if(!fresh){
+            state.elapsed = 0;
+            state.highWater = committed[0].highWater;
+            cutSinceReply.add(session);
+          }
         }
       }
       diagnostics.after = totalTokens - savedTokens;
@@ -351,6 +500,83 @@ export function apply(ctx, config) {
           }
         }
       }
+      // Use only verified tool pairs still on the surface. Append a cue to
+      // the pending turn without touching the existing cache prefix.
+      const linked=compact.config.strategy==="auto";
+      if ((linked || compact.config.strategy === "balanced") && compact.config.autoRecall && pending?.id && pendingTask &&
+          !diagnostics.recallTokens && contextWindow && !signal.aborted && !busy.has(session) &&
+          (beforeCommit || session.seq === logRevision) && !decision.messages.some(m=>m.source?.kind==="live-compact-build")) {
+        const text = (linked?linkedBuildEvidence:buildEvidence)(session.deriveMessages(), pendingTask, pending.id);
+        if (text) {
+          const notice = createUserMessage({source:{kind:"live-compact-build",form:"notice",
+            questionId:pending.id,summary:"Live Compact 构建证据"},content:[{type:"text",text}]});
+          const cost=ctx.tokenMeter.estimateMessage(notice);
+          const ceiling=linked?contextWindow-Math.max(512, (diagnostics.growth??0)*3,pendingTokens*2):contextWindow*.85;
+          if (Number.isSafeInteger(cost) && cost>0 && cost<=(linked?(/嵌套调用|版本对照/.test(text)?448:192):512) && diagnostics.after+Math.ceil(cost*growthScale)<=ceiling) {
+            const messages=decision.messages.slice();
+            messages.splice(pendingIndex,0,notice);
+            decision={...decision,messages};
+            diagnostics.recallTokens=cost;
+            diagnostics.after+=Math.ceil(cost*growthScale);
+          }
+        }
+      }
+      const cautious=compact.config.strategy==="conservative";
+      const allowNotice=!cautious || committed.length>0 ||
+        session.deriveMessages().some(m=>m.source?.kind==="compact-checkpoint");
+      if (allowNotice && compact.config.autoRecall && pendingTask && contextWindow && !signal.aborted &&
+          !busy.has(session) && (beforeCommit || session.seq === logRevision) &&
+          (totalTokens >= compact.config.minTokens || (allowNotice && sameRoute && totalTokens<contextWindow &&
+            totalTokens>=contextWindow*.4 && session.deriveMessages().some(m=>m.source?.kind==="compact-checkpoint"))) &&
+          totalTokens < compact.config.stopTokens && diagnostics.after < contextWindow &&
+          !decision.messages.some(m => m.source?.kind === "live-compact-format" || m.source?.kind === "live-compact-json" || m.source?.kind === "live-compact-state" || m.source?.kind === "live-compact-build" ||
+            m.source?.kind === "live-compact-recall" && m.content?.some(b=>b.text?.includes("此前用户约定的 JSON 字段")))) {
+        const history = beforeCommit ?? session.deriveMessages();
+        const eligible=pending.id && !history.some(m=>m.id===pending.id || m.source?.questionId===pending.id);
+        const snapshot=eligible&&snapshotDelivery(history,pendingTask);
+        const sequence=eligible && !snapshot && (linked || compact.config.strategy==="balanced" ||
+          compact.config.strategy==="economy"&&/初始状态|initial state/i.test(pendingTask)) && stateDelivery(history,pendingTask);
+        const binding=eligible&&!snapshot&&!sequence&&bindingDelivery(history,pendingTask);
+        const standard=eligible && !sequence && missedContract(history, pendingTask, !cautious && totalTokens >= contextWindow * .75);
+        const transition=eligible && !sequence && !standard && transitionDelivery(history,pendingTask);
+        const hint = standard || snapshot || sequence || binding || transition;
+        if (hint) {
+          const reminder = createUserMessage({ source: { kind: hint===snapshot?"live-compact-snapshot":hint===sequence?"live-compact-state":hint===binding?"live-compact-binding":transition?"live-compact-json":"live-compact-format", form:"notice",
+            summary:"Live Compact 交付格式", questionId:pending.id }, content:[{type:"text",text:hint}] });
+          const cost = ctx.tokenMeter.estimateMessage(reminder);
+          const ceiling=(snapshot||sequence||hint===binding)?Math.max(formatLimit,contextWindow-Math.max(512,2*pendingTokens,3*(diagnostics.growth??0))):formatLimit;
+          if (Number.isSafeInteger(cost) && cost>0 && cost<=128 && (diagnostics.recallTokens ?? 0)+cost<=512 && diagnostics.after+Math.ceil(cost*growthScale)<ceiling) {
+            const messages = decision.messages.slice();
+            messages.splice(messages.indexOf(pending),0,reminder);
+            decision = {...decision, messages};
+            diagnostics.recallTokens = (diagnostics.recallTokens ?? 0) + cost;
+            diagnostics.after += Math.ceil(cost*growthScale);
+          }
+        }
+      }
+      // A format reminder governs the final reply only. Keep the tool choice
+      // with the host, and never advance an interrupted or repeated step.
+      if ((allowNotice || config.verificationAfterTools) && config.workReminders !== false && contextWindow && !signal.aborted && !busy.has(session) &&
+          (beforeCommit || session.seq === logRevision) && diagnostics.after + 128 < contextWindow &&
+          !decision.messages.some(m=>m.source?.kind==="live-compact-work") &&
+          (pending || !decision.messages.length)) {
+        const surface=beforeCommit ?? session.deriveMessages();
+        const reserve=!pending&&config.verificationAfterTools&&verificationReserve(surface,config.verificationAfterTools);
+        const hint=reserve?{...reserve,phase:"reserve"}:workProgress(surface,pending);
+        if (hint && (reserve || allowNotice && (!cautious || hint.phase==="failed" || hint.phase==="arguments"))) {
+          const note=createUserMessage({source:{kind:"live-compact-work",form:"notice",summary:"Live Compact 任务进度",
+            questionId:hint.questionId,phase:hint.phase},content:[{type:"text",text:hint.text}]});
+          const tokens=ctx.tokenMeter.estimateMessage(note);
+          if (Number.isSafeInteger(tokens) && tokens>0 && tokens<=128 &&
+              (diagnostics.recallTokens??0)+tokens<=512 && diagnostics.after+Math.ceil(tokens*growthScale)<contextWindow) {
+            const messages=decision.messages.slice();
+            messages.splice(pending?messages.indexOf(pending):messages.length,0,note);
+            decision={...decision,messages};
+            diagnostics.recallTokens=(diagnostics.recallTokens??0)+tokens;
+            diagnostics.after+=Math.ceil(tokens*growthScale);
+          }
+        }
+      }
     } catch (error) {
       diagnostics.reason ??= "step-failed";
       ctx.logger.warn("Live Compact skipped further cuts: " + error.message);
@@ -366,6 +592,7 @@ export function apply(ctx, config) {
     try {
       compact.store.recordRequestStats({
         agent: "dsh", model: modelSelection?.model, modified: newCuts > 0, newCuts, replayedCuts: 0, savedTokens,
+        embeddedRecallTokens: committed.reduce((sum, cut) => sum + cut.recallTokens, 0),
         originalTokens: committed.reduce((sum, cut) => sum + cut.originalTokens, 0),
         compactMs: performance.now() - started, decision: diagnostics,
       });
@@ -446,6 +673,11 @@ export function apply(ctx, config) {
       // DSH only offers an expandable command body for multiline results.
       const text = [
         `本机累计估算减少 ${formatCount(s.totalSavedTokens)} tokens，${formatCount(s.modifiedRequests)} 批，${formatCount(s.totalNewCuts)} 张卡。`,
+        ...(summary.impact?.netTokens != null ? [
+          `近 7 天估算净${summary.impact.netTokens < 0 ? "增加" : "减少"} ${formatCount(Math.abs(summary.impact.netTokens))} tokens，新增摘录减少 ${formatCount(summary.impact.newTokens)}，另行回填 ${formatCount(summary.impact.extraRecallTokens)}。卡内证据已计入摘录。费用变化需对照评测。`,
+        ] : []),
+        ...(summary.impact?.reportedSpendUSD != null ? [`上游回报 ${summary.impact.reported} 条，共 $${summary.impact.reportedSpendUSD.toFixed(8)}。`] : []),
+        ...(summary.impact?.estimatedSpendUSD != null ? [`按模型估算 ${summary.impact.priced} 条，共 $${summary.impact.estimatedSpendUSD.toFixed(8)}。`] : []),
         ...summary.models.map(m =>
           `模型 ${m.model ?? "未归属"} · 压缩 ${formatCount(m.batches)} 次，估算节省 ${formatCount(m.savedTokens)} tokens。`),
         ...(summary.trackingSince
