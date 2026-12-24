@@ -48,7 +48,9 @@ jobs:
         with:
           node-version: '26.15.0'
           cache: npm
-      - run: npm install --prefix .build/dsh-ci --no-audit --no-fund @deepseek-ai/dsh@0.3.0-rc.4
+      # Discover installs the packed plugin by spawning pnpm on PATH.
+      - run: npm install --prefix .build/dsh-ci --no-audit --no-fund @deepseek-ai/dsh@0.3.0-rc.4 pnpm@12.29.0
+      - run: echo "$PWD/.build/dsh-ci/node_modules/.bin" >> "$GITHUB_PATH"
       - run: DSH_BIN="$PWD/.build/dsh-ci/node_modules/.bin/dsh" node scripts/test-dsh.mjs
       - name: Exercise isolated multi-file edit, type check and rebuild offline
         run: DSH_BIN="$PWD/.build/dsh-ci/node_modules/.bin/dsh" node scripts/dsh-multi.mjs
