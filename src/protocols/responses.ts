@@ -14,7 +14,7 @@
  * - `reasoning` items stay glued to their immediately following call/message item when computing cut boundaries.
  */
 
-import { isCheckpointText } from "../core/plan.js";
+import { isCheckpointText, isSlimmedText } from "../core/plan.js";
 import { estimateJsonTokens, estimateTextTokens, fingerprintObject } from "../core/tokens.js";
 import type {
   CanonicalItem,
@@ -212,6 +212,7 @@ export const responsesAdapter: ProtocolAdapter = {
         role,
         isGenuineUserBoundary,
         isCheckpoint: isCkpt,
+        isSlimmed: role === "tool" && isSlimmedText(text),
         toolCalls,
         toolResultIds,
         toolName,
@@ -256,6 +257,12 @@ export const responsesAdapter: ProtocolAdapter = {
       while (cursor < rep.start) {
         out.push(rawItems[cursor]!);
         cursor += 1;
+      }
+
+      if (rep.mode === "tool-slim" && rep.start === rep.end) {
+        out.push({ ...rawItems[rep.start]!, output: rep.cardText });
+        cursor = rep.end + 1;
+        continue;
       }
 
       out.push({

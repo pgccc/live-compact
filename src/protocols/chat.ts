@@ -3,7 +3,7 @@
  * Covers: Antigravity (AGY) Enterprise Gateway mode (`openai` wire protocol) & OpenAI-compatible clients.
  */
 
-import { isCheckpointText } from "../core/plan.js";
+import { isCheckpointText, isSlimmedText } from "../core/plan.js";
 import { estimateJsonTokens, estimateTextTokens, fingerprintObject } from "../core/tokens.js";
 import type {
   CanonicalItem,
@@ -112,6 +112,7 @@ export const chatAdapter: ProtocolAdapter = {
         role,
         isGenuineUserBoundary: role === "user" && text.trim().length > 0,
         isCheckpoint: isCkpt,
+        isSlimmed: role === "tool" && isSlimmedText(text),
         toolCalls,
         toolResultIds,
         toolName,
@@ -156,6 +157,11 @@ export const chatAdapter: ProtocolAdapter = {
       while (cursor < rep.start) {
         out.push(rawMessages[cursor]!);
         cursor += 1;
+      }
+      if (rep.mode === "tool-slim" && rep.start === rep.end) {
+        out.push({ ...rawMessages[rep.start]!, content: rep.cardText });
+        cursor = rep.end + 1;
+        continue;
       }
       out.push({ role: "user", content: rep.cardText });
       cursor = rep.end + 1;

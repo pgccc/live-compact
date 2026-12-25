@@ -2,17 +2,25 @@
 
 [简体中文](README.md) | English · [Configuration and internals](docs/ADVANCED.en.md) · [Release history](https://github.com/pgccc/live-compact/releases)
 
-Live Compact turns older file reads, search results and build logs into excerpts while keeping recent actions in view. When a follow-up needs an exact detail, you can retrieve the original text from a local backup.
+Live Compact slims older file reads, search results and build logs in place into structural skeletons while keeping assistant reasoning, tool calls and recent actions intact, falling back to multi-turn excerpts only when needed. Original text can be recalled on demand from verified local backups.
 
 Live Compact works with Codex, Claude Code, Antigravity, Magpie and DeepSeek Harness (DSH) through a local proxy or a native integration.
 
 [Install the DSH plugin](#install-the-dsh-plugin) · [Set up Codex](#set-up-codex) · [Try one session](#try-one-session) · [View statistics](#view-compression-statistics)
 
-## What’s new in [Live Compact 1.2.0](https://www.npmjs.com/package/live-compact/v/1.2.0) and [DSH plugin 0.4.0](https://www.npmjs.com/package/dsh-live-compact-pro/v/0.4.0)
+## What’s new in [Live Compact 1.3.0](https://www.npmjs.com/package/live-compact/v/1.3.0) and [DSH plugin 0.5.0](https://www.npmjs.com/package/dsh-live-compact-pro/v/0.5.0)
 
-- **Choose a strategy for your workload.** Start with automatic mode or select conservative, balanced or economy. [Set prices per model](docs/PRICING.md) to see cost estimates separately from reported charges.
-- **Give the cache time to recover.** After a sharp drop in cache hits, conservative mode delays lossy rewrites so follow-up questions can still use the original text. Waiting can increase input costs. Batches of repeated logs can skip the wait when folding is lossless and expected to pay for itself.
-- **Reserve capacity for complex tasks.** Set an output ceiling for event sequences, nested snapshots and rollback simulations. When the host reserves a verification step, the plugin can remind the model to build after edits. These [budget and recovery options](docs/ADVANCED.en.md#rollback-budgets-and-empty-responses) are off by default.
+- **Thinking-preserving in-place tool slimming (Tier 1).** Across DSH and all four proxy protocols (Responses, Messages, Chat, Gemini), compaction prefers slimming individual `tool_result` entries in place while keeping every assistant message and `tool_call` intact, without inserting synthetic turns. Multi-turn span cards (Tier 2) are used only as a fallback when in-place slimming cannot meet the minimum savings.
+- **Multi-language skeletonizer with verbatim core declarations.** Source files, search listings, JSON/YAML/TOML, Markdown, and logs are distilled into clean structural skeletons. Compact core declarations are inlined verbatim with original line numbers to reduce redundant re-reads and recalls. Compact contract/anchor files and files defining symbols named in the active prompt are protected automatically.
+- **Turn-boundary scheduling and denoised defaults.** `compactAtTurnBoundary` (enabled by default) defers non-emergency cuts until the active tool chain finishes (`mid-turn-wait`) so compaction does not interrupt mid-turn reasoning, and repeat incremental slimming enforces `batchMinSavings`. Standalone work reminders, task guidance, and cryptic numeric templates (`workReminders`, `taskGuidance`, `structuredEncoding`) are now off by default. See [thinking-preserving slimming](docs/ADVANCED.en.md#thinking-preserving-slimming-and-turn-boundary-scheduling).
+
+### Thinking-preserving live check (DSH 0.5.0 + DeepSeek-V4.1-Flash)
+
+In isolated DSH sessions under a tight 30K context window on the same multi-file repository:
+
+- **5-turn audit & refactor comparison (vs. legacy span compaction):** Maintained 13/13 strict factual and code verification passes while cutting tool calls from 32 to **19 (−40.6%)**, manual recalls from 11 to **1 (−90.9%)**, total input from 923K to **719K (−22.1%)**, and uncached input from 183.4K to **149.8K (−18.3%)**, with zero extra standalone notices.
+- **15-turn tight-window long session:** Across 55 model requests and 5 compaction batches (7 in-place slims + 2 emergency span fallbacks, 23,503 net tokens saved), passed **9/9 factual and end-to-end code checks** with **0 errors, 0 recalls**, **93.4% cached input**, and **2.75 ms** average compaction latency.
+- **Offline 60-turn stress run** (all 4 proxy protocols + DSH, 300 turns total): Proxy `p95 ≤ 10.2 ms`, DSH `p95 = 6.67 ms`, peak RSS 133 MiB, 100% restart replay and backup recall parity.
 
 ## 3,200 live regression turns
 
@@ -100,7 +108,7 @@ Replace `codex` with `claude` or `agy` to launch another CLI. From a checkout, u
 
 ## Compaction and recall
 
-- **When to compact.** The engine tracks context usage and growth. It favors duplicate reads, search listings and successful logs while protecting recent actions, errors and edits. Compaction is lossy. Keep the client’s native compaction enabled.
+- **When to compact.** The engine tracks context usage and growth, waiting for turn boundaries outside emergency pressure and preferring in-place slimming of older reads, search listings and successful logs while keeping assistant reasoning, recent actions, errors, contract anchors and edits intact. Compaction is lossy; keep the client’s native compaction enabled.
 - **Recover details.** The engine writes a local backup and verifies its SHA-256 digest before replacing text. When Codex resends full history, adaptive mode can restore lines relevant to the current question. Run `live-compact list --limit 20` to find references and `live-compact recall REF` to read one.
 - **Preserve cached input.** Later requests reuse verified excerpts to keep the prefix stable. Under normal pressure, cloud Responses requests can defer compaction if estimated savings do not cover rewriting and recall.
 
@@ -138,7 +146,7 @@ The proxy listens on a random loopback port and exits with the client. Client co
 
 ### Global CLI and persistent setup
 
-Install with `npm install -g live-compact@latest`. In a checkout, `npm run install:global` builds and copies the package to the global npm directory. You can also run `npm pack` on a build machine, transfer the archive, and install it with `npm install -g --ignore-scripts ./live-compact-1.2.0.tgz`.
+Install with `npm install -g live-compact@latest`. In a checkout, `npm run install:global` builds and copies the package to the global npm directory. You can also run `npm pack` on a build machine, transfer the archive, and install it with `npm install -g --ignore-scripts ./live-compact-1.3.0.tgz`.
 
 Use the following commands as an alternative to `init`.
 

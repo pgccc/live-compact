@@ -15,8 +15,12 @@ export interface CanonicalToolCall {
   command: string;
 }
 
+export type CutMode = "span" | "tool-slim";
+
 export interface CanonicalItem {
   foldedLog?: boolean;
+  /** True if this tool result has already been slimmed in-place (Tier 1). */
+  isSlimmed?: boolean;
   hasAttachment?: boolean;
   /** Original index in the client wire array. */
   wireIndex: number;
@@ -65,6 +69,7 @@ export interface CutSpan {
   end: number;
   tokens: number;
   gain: number;
+  mode?: CutMode;
   pointerOnly?: boolean;
   longRead?: boolean;
 }
@@ -82,6 +87,8 @@ export interface CutRecord {
   /** Count of completed rounds in the unmodified history when first committed. */
   committedRounds?: number;
   highWater?: boolean;
+  /** "tool-slim" replaces only a single tool result payload in-place; "span" replaces a balanced message range. */
+  mode?: CutMode;
   cutId: string;
   refId: string;
   createdAt: string;
@@ -122,6 +129,12 @@ export interface LiveCompactConfig {
   strategy: Strategy;
   modelPrices: import("./model-prices.js").PriceTable;
   continuity: boolean;
+  /** Prefer Tier 1 in-place tool payload slimming so assistant reasoning and tool calls stay intact. */
+  preserveThinking: boolean;
+  /** Defer non-emergency compaction until a turn boundary (after the model finishes thinking and replying). */
+  compactAtTurnBoundary: boolean;
+  /** Allow pre-display structured row / layout encoding (¤/§/pythonFocus). Off by default to avoid decoding overhead. */
+  structuredEncoding: boolean;
   predictive: boolean;
   contextWindow?: number;
   cooldownSteps: number;
@@ -201,6 +214,7 @@ export type DecisionDiagnostics = Partial<import("./continuity.js").ScheduleDiag
   cautiousDeferred?: boolean;
   repeatDeferred?: boolean;
   freshLog?: boolean;
+  slimmed?: boolean;
   encoding?: "focus"|"code"|"mixed"|"log"|"compiler"|"source"|"runs";
   encodedRows?: number;
   hotPrefix?: boolean;
@@ -315,6 +329,7 @@ export interface ProtocolAdapter {
       end: number;
       cardText: string;
       refId: string;
+      mode?: CutMode;
       migratedCacheControl?: Record<string, unknown>;
     }>,
   ): Record<string, unknown>;

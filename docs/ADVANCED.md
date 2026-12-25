@@ -15,6 +15,16 @@
 
 保护范围、单批上限和成本判断可能使压缩无法降至目标。保留宿主原生压缩。
 
+## 保思考原地瘦身与回合边界调度
+
+默认启用 `preserveThinking`（环境变量 `LIVE_COMPACT_PRESERVE_THINKING`）与 `compactAtTurnBoundary`（环境变量 `LIVE_COMPACT_TURN_BOUNDARY`），在 DSH 与四个代理协议（Responses、Messages、Chat、Gemini）保持一致：
+
+1. **Tier 1 原地工具瘦身优先**。常规和高压调度优先原地瘦身单条 `tool_result`（标记 `[live-compact:slim]`），保留所有 `assistant` 文本与 `tool_call`，不插入伪对话节点。仅当原地瘦身无法满足最低净节省时，才回退到跨轮摘录卡（Tier 2）。已瘦身位置同样作为单调检查点左边界，保证前缀缓存稳定。
+2. **多语言结构骨架与核心声明内联**。`src/core/skeleton.ts` 自动剥离 DSH `<path>/<content>` 包装和顺序行号，对源码、搜索输出、JSON/YAML/TOML、Markdown 和常规日志生成结构骨架；紧凑核心声明按原行号直接内联源码正文，降低压缩后的重复重读与回查需求。
+3. **锚点文件与符号定义保护**。常规压力下自动保护紧凑契约文件（如 `types.*`、`*.d.ts`、`schema.*`、`package.json`、`tsconfig.json`、`AGENTS.md`、`README.md`）、多次引用文件，以及定义了当前用户问题所提函数/类/常量的源码文件。
+4. **回合边界等待与增量门槛**。非紧急且未预测溢出时，若当前仍在工具调用链中途（未到下一条真实用户输入，且本轮工具循环未超限），调度器返回 `mid-turn-wait` 延后压缩，避免打断模型连续推理。已有压缩点后非紧急增量瘦身要求单批净收益至少达到 `batchMinSavings`。
+5. **去噪默认配置**。数字模板编码 `structuredEncoding`（`LIVE_COMPACT_STRUCTURED_ENCODING`）以及 DSH 的 `workReminders`、`taskGuidance` 默认关闭，减少额外系统提醒和符号解码负担；DSH 增长估值会扣除瞬时 `reasoningTokens`，避免深思考误触发高压重切。
+
 ## 预测调度与本地诊断
 
 默认启用 `predictive`。取最近用户问题和最后检查点之后的最近 3 个完整工具轮，以 token 数中位数估算未来至多 3 轮的增量。样本不足时沿用静态策略。进入常规合并区后，预计达到窗口 85% 会提高释放目标，预计达到 95% 可在至少 2 轮后提前处理。上批属于高压或预测提前触发时，须当前未满窗、预计将满窗且已过半个冷却期（至少 3 轮）才能提前处理。证据保护和最低收益仍按实际占用判断，成本门槛与卡片上限照常生效。`run`、`start` 支持 `--no-predictive`，也可以设置 `predictive: false` 或 `LIVE_COMPACT_PREDICTIVE=false`。
@@ -207,7 +217,7 @@ DSH 在可见、校验通过的摘录卡中按读取来源和函数名匹配。�
 | 现象 | 含义与建议 |
 | --- | --- |
 | `below-pressure`、`below-min-tokens`、`too-short` | 会话较短或窗口压力低，继续正常使用。 |
-| `cache-cost`、`cooldown`、`protected-evidence` | 重写成本较高、正在冷却或需保留关键证据。 |
+| `cache-cost`、`cooldown`、`protected-evidence`、`mid-turn-wait` | 重写成本较高、正在冷却、需保留关键证据，或正等待当前工具链结束再压缩。 |
 | `backup-*`、`ledger-write-failed` | 检查目录权限、剩余空间和配额，先运行 `live-compact cleanup` 预览。 |
 | `x-live-compact-status: inspection-failed:阶段` | 代理保留原始请求及编码并尝试转发。阶段为 decode、parse、prices、engine 或 serialize。先检查压缩格式和 JSON，再核对客户端与代理版本。普通透传仍为 passthrough。 |
 
@@ -283,6 +293,7 @@ src/
 │   ├── config.ts       # 配置解析（显式配置 > 环境变量 > 默认值）
 │   ├── tokens.ts       # 中英混合 Token 估算、内容寻址指纹、云端/本地识别
 │   ├── plan.ts         # 切点选择与工具轮保护
+│   ├── skeleton.ts     # 多语言源码/搜索/配置/日志结构骨架提取与紧凑核心声明内联
 │   ├── cards.ts        # 卡片、证据摘录与失败判定
 │   ├── ledger.ts       # 会话账本、活动租约、并发版本校验
 │   ├── archive-quota.ts # 备份容量、轮转与清理

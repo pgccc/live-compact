@@ -30,8 +30,8 @@ test("DSH can recover a full window during high-water cooldown without cutting t
     () => 300, { contextWindow: 65000, highWater: true, elapsed });
   assert.equal(plan(64999, 1).length, 0);
   assert.equal(plan(65000, 0).length, 0);
-  assert.deepEqual(plan(65000, 1).map(c => c.shadowedSeqs), [[4, 7]]);
-  assert.equal(plan(66000, 1)[0]?.shadowedTokenCount, 9298);
+  assert.deepEqual(plan(65000, 1).map(c => c.shadowedSeqs), [[7]]);
+  assert.equal(plan(66000, 1)[0]?.shadowedTokenCount, 9199);
 });
 type Message = Parameters<typeof dshItems>[0][number];
 
@@ -67,12 +67,13 @@ function setup(t: import("node:test").TestContext, options = {}) {
   return { shadowDir, engine, messages, nodes, prepare };
 }
 
-test("DSH selects complete tool pairs by surface seq, preserves recent rounds and scopes recall", t => {
+test("DSH selects tool results in-place by surface seq, preserves assistant reasoning & recent rounds and scopes recall", t => {
   const { prepare, engine } = setup(t);
   const cut = prepare()!;
-  assert.deepEqual(cut.shadowedSeqs, [4, 7]);
-  assert.equal(cut.shadowedTokenCount, 9298);
-  assert.equal(cut.saved, 9000);
+  assert.equal(cut.mode, "tool-slim");
+  assert.deepEqual(cut.shadowedSeqs, [7]);
+  assert.equal(cut.shadowedTokenCount, 9199);
+  assert.equal(cut.saved, 8900);
   assert.ok(cut.text.includes(cut.refId));
   assert.ok(!cut.text.includes("middle [a.b]"));
   const query = { ref_id: cut.refId, pattern: "[a.b]" };
@@ -107,8 +108,8 @@ test("DSH preserves cleared prompt slots without shifting tool pairs or cutting 
     return engine.prepareBatch("s1", route, aligned, nodes, 60000, () => 300, {contextWindow: 65000})[0];
   };
   const cut = plan()!;
-  assert.deepEqual(cut.shadowedSeqs, [4, 7]);
-  assert.equal(cut.shadowedTokenCount, 9298);
+  assert.deepEqual(cut.shadowedSeqs, [7]);
+  assert.equal(cut.shadowedTokenCount, 9199);
   // Move the second placeholder between the call and its result.
   nodes.splice(3, 0, ...nodes.splice(2, 1));
   assert.equal(plan(), undefined);
@@ -207,12 +208,12 @@ test("DSH defers a small rewrite only for observed same-route prefix hits and dr
   const { cuts, diagnostics } = plan();
   assert.deepEqual(cuts, []);
   assert.equal(diagnostics.reason, "cache-prefix");
-  assert.equal(diagnostics.warmTokens, 59900);
-  assert.equal(diagnostics.plannedSavings, 9000);
+  assert.equal(diagnostics.warmTokens, 59800);
+  assert.equal(diagnostics.plannedSavings, 8900);
   engine.store.recordRequestStats({
     agent: "dsh", modified: false, newCuts: 0, replayedCuts: 0, savedTokens: 0, compactMs: 1, decision: diagnostics,
   });
-  assert.equal(engine.store.readStats().lastDecision?.warmTokens, 59900);
+  assert.equal(engine.store.readStats().lastDecision?.warmTokens, 59800);
   assert.equal(plan("other").cuts.length, 1);
   assert.equal(plan("s1", {...route, provider: "other"}).cuts.length, 1);
   assert.equal(plan("s1", {...route, model: "other"}).cuts.length, 1);
@@ -224,9 +225,9 @@ test("DSH defers a small rewrite only for observed same-route prefix hits and dr
 test("DSH honors prefix offsets, missing or cold meters, opt-out and manual prices", t => {
   const { plan, observe } = cacheCase(t);
   assert.ok(plan().cuts.length);
-  observe(18101);
+  observe(18001);
   assert.equal(plan().diagnostics.reason, "cache-prefix");
-  observe(18100);
+  observe(18000);
   assert.equal(plan().cuts.length, 1);
   for (const cached of [0, 99, undefined]) {
     observe(cached);
@@ -251,8 +252,11 @@ test("route-aware scheduling uses actual capacity even when the catalog has no m
     assert.equal(diagnostics.window, 1_048_576);
     assert.equal(diagnostics.plannedSavings, undefined);
   }
+  const midDiag: import("../src/core/types.js").DecisionDiagnostics = {};
+  engine.prepareBatch("s1", route, messages, nodes, 420000, () => 300, {prices, diagnostics: midDiag});
+  assert.equal(midDiag.reason, "mid-turn-wait");
   const diagnostics: import("../src/core/types.js").DecisionDiagnostics = {};
-  engine.prepareBatch("s1", route, messages, nodes, 420000, () => 300, {prices, diagnostics});
+  engine.prepareBatch("s1", route, messages, nodes, 420000, () => 300, {prices, pendingTask: "Continue", diagnostics});
   assert.equal(diagnostics.keep, 15);
   assert.equal(diagnostics.window, 1_048_576);
   // A fresh cache forecast must not veto a real high-pressure cut.
@@ -286,7 +290,7 @@ test("automatic catalog pricing protects a cheap warm suffix and honors a manual
   assert.equal(deferred.cuts.length, 0);
   assert.equal(deferred.diagnostics.reason, "cache-cost");
   assert.equal(deferred.diagnostics.cacheRatio, .02);
-  assert.equal(deferred.diagnostics.warmTokens, 99900);
+  assert.equal(deferred.diagnostics.warmTokens, 99800);
   const allowed = plan(manual);
   assert.equal(allowed.diagnostics.cacheRatio, 1);
   assert.equal(allowed.cuts.length, 1);

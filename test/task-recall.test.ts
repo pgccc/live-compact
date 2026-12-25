@@ -100,7 +100,7 @@ test("DSH prices task-specific evidence inside a new checkpoint before committin
   const {cut, diagnostics, engine} = dsh(t, "登录超时怎么处理？");
   assert.ok(cut.text.includes(RECALL_MARK));
   assert.match(cut.text, /登录超时，设备拒绝连接/);
-  assert.equal(cut.saved, 9300 - estimateTextTokens(cut.text));
+  assert.equal(cut.saved, 9200 - estimateTextTokens(cut.text));
   assert.equal(diagnostics.plannedSavings, cut.saved);
   assert.ok(diagnostics.recallTokens! > 0 && diagnostics.recallTokens! <= QUESTION_BUDGET);
   assert.equal(cut.recallTokens, diagnostics.recallTokens);
@@ -110,7 +110,7 @@ test("DSH prices task-specific evidence inside a new checkpoint before committin
 test("DSH notices default on, honor opt-out and require verified visible tool ranges, session and budget", t => {
   const {shadowDir, engine, card, cut} = dsh(t);
   const task = "file0.ts 中 loginCount 是多少？";
-  assert.match(cut.text, /（覆盖原消息区间 /);
+  assert.match(cut.text, /\[live-compact:slim\] 引用编号: dsh_/);
   const note = engine.taskRecall("one", [card], task, estimateTextTokens);
   assert.equal(note?.refId, cut.refId);
   assert.ok(note!.text.includes(cut.refId));
@@ -293,10 +293,10 @@ test("shared exact credit supports source lines and settings but never exceeds t
   assert.equal(ask(full,query),undefined);
   assert.equal(ask([...full.slice(0,-2),notice(job,"prior-413"),donor],query),undefined);
   assert.equal(ask([...full.slice(0,-2),notice(job,"prior-412"),donor],query)?.tokens,100);
-  // The fixture archives a 9300-token span and keeps a 300-token checkpoint.
+  // Tier 1 slimming archives the 9200-token tool output and keeps a 300-token replacement (saved=8900, 1/4=2225).
   const maxSource = [...used(log),job,donor,notice(log,"prior-512-c"),notice(log,"prior-512-d")];
-  assert.equal(ask([...maxSource,notice(log,"prior-102")],query)?.tokens,100);
-  assert.equal(ask([...maxSource,notice(log,"prior-103")],query),undefined);
+  assert.equal(ask([...maxSource,notice(log,"prior-77")],query)?.tokens,100);
+  assert.equal(ask([...maxSource,notice(log,"prior-78")],query),undefined);
   assert.equal(engine.taskRecall("s",[...used(log),job],query,
     text => text.startsWith("prior-") ? 512 : 513,"huge",1000),undefined);
 });

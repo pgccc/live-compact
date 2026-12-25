@@ -20,7 +20,8 @@ function isReplayableCut(value: unknown): value is CutRecord {
     typeof value.shadowSha256 === "string" && /^[a-f0-9]{64}$/.test(value.shadowSha256) &&
     typeof value.shadowBytes === "number" && Number.isSafeInteger(value.shadowBytes) && value.shadowBytes >= 0 &&
     typeof value.spanLength === "number" &&
-    Number.isInteger(value.spanLength) && value.spanLength > 0;
+    Number.isInteger(value.spanLength) && value.spanLength > 0 &&
+    (value.mode === undefined || value.mode === "span" || (value.mode === "tool-slim" && value.spanLength === 1));
 }
 
 export function readLedgerFile(path: string, strict = false): SessionLedger | undefined {

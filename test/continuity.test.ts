@@ -85,7 +85,10 @@ test("recognized errors, mutations and agent results survive emergency pressure"
   input[6]!.output += "\nError: keep this";
   input[7]!.name = "subagent";
   const cuts = planBatch(responsesAdapter.parse({input}).items,cfg,pressure(cfg,90000,100000)!,()=>100,"cut");
-  assert.deepEqual(cuts.map(c => [c.start,c.end]),[[9,10]]);
+  assert.deepEqual(cuts.map(c => [c.start,c.end]),[[10,10]]);
+  assert.equal(cuts[0]?.mode,"tool-slim");
+  const spanCuts = planBatch(responsesAdapter.parse({input}).items,{...cfg,preserveThinking:false},pressure(cfg,90000,100000)!,()=>100,"cut");
+  assert.deepEqual(spanCuts.map(c => [c.start,c.end]),[[9,10]]);
 });
 
 test("mid-pressure threshold is net of actual cards, no backups for a rejected plan", t => {
@@ -124,7 +127,9 @@ test("main engine keeps the tail, replays a batch byte-for-byte after restart an
   const emergency = restarted.processRequest(history(24),meta);
   assert.ok(emergency.newCuts > 0);
   const rewind = restarted.processRequest(history(2),meta);
-  assert.equal(rewind.replayedCuts,0);
+  assert.equal(rewind.replayedCuts,2);
+  const diverged = restarted.processRequest(history(2,500),meta);
+  assert.equal(diverged.replayedCuts,0);
 });
 
 test("main batch preserves pinned gaps, charges cache cost once, and replays multiple cuts", t => {
@@ -208,16 +213,16 @@ test("diagnostic overflow, execution failures and user-named source stay intact"
   assert.equal(plan().length,0);
 });
 
-test("when parallel result excerpts omit a tool, its action and reference survive", () => {
+test("when parallel result excerpts omit a tool in span mode, its action and reference survive", () => {
   const {input} = history(11,1);
-  const results = Array.from({length:4},(_,i) => ({type:"function_call_output",call_id:"p"+i,
-    output:("x".repeat(220)+"\n").repeat(100)}));
+  const results = Array.from({length:6},(_,i) => ({type:"function_call_output",call_id:"p"+i,
+    output:Array.from({length:120},(_,line) => `export function fn_${i}_${line}(arg_${line}: number) { return ${line}; }`).join("\n")}));
   const calls = results.map((r,i) => ({type:"function_call",call_id:r.call_id,name:"read",
     arguments:JSON.stringify({path:"parallel"+i+".js"})}));
   input.splice(1,2,...calls,...results);
-  const [cut] = planBatch(responsesAdapter.parse({input}).items,cfg,pressure(cfg,135000,1000000)!,()=>600,"cut");
+  const [cut] = planBatch(responsesAdapter.parse({input}).items,{...cfg,preserveThinking:false},pressure(cfg,135000,1000000)!,()=>600,"cut");
   assert.ok(cut && cut.text.includes("已省略"));
-  for (let i=0;i<4;i++) {
+  for (let i=0;i<6;i++) {
     assert.ok(cut.text.includes("p"+i));
     assert.equal(cut.text.split("parallel"+i+".js").length,2);
   }

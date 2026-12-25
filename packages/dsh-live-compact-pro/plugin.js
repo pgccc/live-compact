@@ -17,11 +17,16 @@ import { maySchedule, schedule } from "../../src/core/continuity.ts";
 import { alignDshMessages, DshCompact, dshInputPressure, DSH_AUTO_RECALL } from "../../src/adapters/dsh.ts";
 import { evidenceDigest, checkEvidenceAnswer } from "../../src/core/evidence-check.ts";
 import { exactLookup } from "../../src/core/auto-recall.ts";
+import { isSlimmedText } from "../../src/core/plan.ts";
 
 export const name = "dsh-live-compact-pro";
 export const inject = ["tools", "commands", "tokenMeter"];
 export const Config = z.object({
-  workReminders: z.boolean().default(true),
+  preserveThinking: z.boolean().default(true),
+  compactAtTurnBoundary: z.boolean().default(true),
+  structuredEncoding: z.boolean().default(false),
+  taskGuidance: z.boolean().default(false),
+  workReminders: z.boolean().default(false),
   resumeEmptyWork: z.boolean().default(false),
   verificationAfterTools: z.number().step(1).min(1).max(60),
   simulationOutputLimit: z.number().step(1).min(256).max(16384),
@@ -150,6 +155,7 @@ function describeDecision(d) {
     "backup-failed": "备份失败，已保留原文",
     "unknown-window": "等待当前模型窗口", "below-min-tokens": "未达最低输入量", "below-pressure": "窗口压力低",
     "above-stop-line": "达到停止线", "high-water-wait": "等待再次进入高压", cooldown: "冷却中",
+    "mid-turn-wait": "等待本轮思考完成后再压缩",
     "no-complete-rounds": "没有完整工具轮", "recent-rounds": "保留最近工具轮",
     "protected-evidence": "保护关键证据", "large-only": "仅处理超大输出", "chunk-limit": "单段过大",
     "insufficient-savings": "预计净收益不足", "cache-cost": "缓存成本过高", "adaptive-warming": "观察缓存命中",
@@ -168,6 +174,7 @@ function describeDecision(d) {
     ...(d.recallTokens ? ["按任务补回约 " + tokens(d.recallTokens) + " tokens。"] : []),
     ...(d.cacheRatio !== undefined ? ["缓存读取单价为普通输入的 " + (100 * d.cacheRatio).toFixed(2) + "%。"] : []),
     ...(d.freshLog ? ["本步在首次发送前折叠新工具结果，保留原工具调用和已有前缀。"] : []),
+    ...(d.slimmed ? ["本步采用原位瘦身模式（保留模型分析结论与工具调用轨迹，仅压缩旧工具输出正文）。"] : []),
     ...(d.repeatDeferred ? ["已有压缩记录，本次重写预计持续收益不足，继续沿用当前前缀。"] : []),
     ...(d.recoveredPrefix ? ["单次零命中后已连续恢复，保留冷缓存风险记录。"] : []),
     ...(d.cautiousDeferred ? ["保守模式暂缓改写，缺少回本依据或预计持续收益不足。"] : []),
@@ -194,29 +201,48 @@ function shadowPrice({ shadowedSeqs, shadowedTokenCount }) {
 
 // Desktop groups checkpoints by compactionId. Only the individual ranges may
 // arm a replacement price, since gaps between them stay on the surface.
-function commitBatch(session, turn, signal, cuts, committed, fresh) {
+function commitBatch(session, turn, signal, cuts, committed, fresh, slimSources) {
   const compactionId = randomUUID();
+  const isSlimBatch = !fresh && cuts.every(cut => cut.mode === "tool-slim");
   const entries = cuts.map(cut => {
     const price = shadowPrice(cut);
     const { start, end } = price.shadowedRange;
     if (fresh) {
       if (cuts.length!==1 || start!==end || start!==fresh.seq) throw new Error("Stale result");
-      return {cut,price,message:fresh.message};
+      return { cut, price, eventType: "tool/result", message: fresh.message, replacement: { ...fresh.data, message: fresh.message } };
+    }
+    if (cut.mode === "tool-slim") {
+      if (start !== end) throw new Error("Tool slim must target a single tool result");
+      const origData = slimSources?.get(start);
+      if (!origData?.message || origData.message.role !== "tool") {
+        throw new Error("Missing original tool/result event for slimming");
+      }
+      const message = { ...origData.message, content: [{ type: "text", text: cut.text }] };
+      return { cut, price, eventType: "tool/result", message, replacement: { ...origData, message } };
     }
     if (!toolPairingBalancedBefore(session, start) || !toolPairingBalancedAfter(session, end)) {
       throw new Error("Unbalanced DSH tool range");
     }
-    return { cut, price, message: checkpoint(compactionId, cut.text) };
+    const message = checkpoint(compactionId, cut.text);
+    return { cut, price, eventType: "user/message", message, replacement: message };
   });
   const lifecycle = { compactionId, turn };
-  const metadata = { compactionId, provider: name, model: fresh ? "local-status" : cuts[0].highWater ? "local-extract-high" : "local-extract" };
+  const metadata = {
+    compactionId,
+    provider: name,
+    model: fresh
+      ? "local-status"
+      : isSlimBatch
+        ? (cuts[0].highWater ? "local-slim-high" : "local-slim")
+        : (cuts[0].highWater ? "local-extract-high" : "local-extract"),
+  };
   const opened = session.append("compaction/start", lifecycle);
   let complete = false;
   try {
     // V4 replay validates every summary/prune against a contiguous span
     // that is still on the surface. The final summary prices the final
     // replacement only. Its display text covers all cards in this batch.
-    for (const { cut, price, message } of entries) {
+    for (const { cut, price, eventType, message, replacement } of entries) {
       signal.throwIfAborted();
       const { start, end } = price.shadowedRange;
       const last = committed.length + 1 === entries.length;
@@ -224,14 +250,13 @@ function commitBatch(session, turn, signal, cuts, committed, fresh) {
       if (last && entries.length > 1) {
         const records = cuts.reduce((n, c) => n + c.shadowedSeqs.length, 0);
         const tokens = cuts.reduce((n, c) => n + c.shadowedTokenCount, 0);
-        const total = `本批 ${cuts.length} 张卡，共替换 ${records} 条历史记录，原文约 ${tokens} tokens。`;
+        const total = `本批 ${cuts.length} 项，共替换 ${records} 条历史记录，原文约 ${tokens} tokens。`;
         summary = [{ type: "text", text: total + "\n\n" + cuts.map(c => c.text).join("\n\n---\n\n") }];
       }
       const meter = last
         ? session.append("compaction/summary", { ...metadata, ...price, summary })
         : session.append("compaction/prune", price);
-      const replacement=fresh ? {...fresh.data,message} : message;
-      session.append(fresh?"tool/result":"user/message", replacement, {
+      session.append(eventType, replacement, {
         surfaceOp: { op: "replace", startSeq: start, endSeq: end },
         sourceEventSeqs: [opened.seq, meter.seq, ...cut.shadowedSeqs],
       });
@@ -248,10 +273,23 @@ function usageAnchor(data) {
   const source = data?.message?.source;
   if (!usage || !source || !Number.isSafeInteger(usage.inputTokens) || !Number.isSafeInteger(usage.outputTokens)) return;
   const input = usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
-  if (Number.isSafeInteger(input) && input > 0 && usage.outputTokens >= 0)
-    return { input, cached:usage.cacheReadTokens, output:usage.outputTokens, provider:source.provider, model:source.model,
+  if (Number.isSafeInteger(input) && input > 0 && usage.outputTokens >= 0) {
+    // Reasoning/thinking tokens do not persist into subsequent input prompts.
+    // Measure retained visible output so deep thinking does not inflate growth/headroom
+    // and trigger panic cache-busting re-cuts.
+    let retainedOutput = usage.outputTokens;
+    if (Number.isSafeInteger(usage.reasoningTokens) && usage.reasoningTokens > 0) {
+      retainedOutput = Math.max(0, usage.outputTokens - usage.reasoningTokens);
+    } else if (Array.isArray(data.message?.content) && data.message.content.some(b => b.type === "reasoning")) {
+      const visibleChars = data.message.content
+        .filter(b => b.type !== "reasoning")
+        .reduce((sum, b) => sum + (typeof b.text === "string" ? b.text.length : typeof b.arguments === "string" ? b.arguments.length + (b.name?.length ?? 0) : 0), 0);
+      retainedOutput = Math.min(usage.outputTokens, Math.ceil(visibleChars / 2) + 32);
+    }
+    return { input, cached:usage.cacheReadTokens, output:retainedOutput, provider:source.provider, model:source.model,
       replyId: !data.interrupted && !data.message.isError &&
         data.message.content.every(b=>b.type==="text" || b.type==="reasoning") ? data.message.id : undefined };
+  }
 }
 
 export function apply(ctx, config) {
@@ -378,18 +416,23 @@ export function apply(ctx, config) {
       else if (!maySchedule(compact.config, totalTokens, contextWindow, modelWindow)) {
         Object.assign(diagnostics, schedule(compact.config, totalTokens, contextWindow, state?.elapsed, state?.highWater, [], { modelWindow }).diagnostics);
       } else {
+        let loadedEvents;
         if (!state) {
           const events = await session.readEvents(0, logRevision);
+          loadedEvents = events;
           if (session.seq !== logRevision || signal.aborted) return decision;
           const last = events.findLast(e => e.type === "compaction/start" || e.type === "compaction/end"
             || e.type === "session/end-seed");
           if (last?.type === "compaction/start") busy.add(session);
           const visible = new Set(session.surface.nodes);
-          // The summary immediately precedes the last checkpoint in the batch.
+          // The summary immediately precedes the last checkpoint or slimmed tool in the batch.
           const visibleIds = new Set(events.filter(e => visible.has(e.seq) && e.type === "user/message"
             && e.data.source?.kind === "compact-checkpoint").map(e => e.data.source.compactionId));
+          const visibleSources = new Set(events.filter(e => visible.has(e.seq))
+            .flatMap(e => Array.isArray(e.sourceEventSeqs) ? e.sourceEventSeqs : []));
           const summary = events.findLast(e => e.type === "compaction/summary" &&
-            e.data.provider === name && visibleIds.has(e.data.compactionId));
+            e.data.provider === name && e.data.model !== "local-status" &&
+            (visibleIds.has(e.data.compactionId) || visibleSources.has(e.seq)));
           // A fresh tool-result replacement has not invalidated any paid
           // prefix. Exclude only those matched lifecycle events on resume.
           const folds = new Set(events.filter(e=>e.type==="compaction/summary"&&
@@ -403,7 +446,7 @@ export function apply(ctx, config) {
             prefix,
             previous: previousReply?.type === "assistant/message" ? usageAnchor(previousReply.data) : undefined,
             elapsed: summary ? events.filter(e => e.seq > summary.seq && e.type === "assistant/message").length : Infinity,
-            highWater: summary?.data.model === "local-extract-high",
+            highWater: summary?.data.model === "local-extract-high" || summary?.data.model === "local-slim-high",
           };
           states.set(session, state);
         }
@@ -458,9 +501,19 @@ export function apply(ctx, config) {
         }
         if (session.seq !== logRevision || signal.aborted || busy.has(session)) return decision;
         if (cuts.length) {
+          let slimSources;
+          if (!fresh && cuts.some(c => c.mode === "tool-slim")) {
+            const events = loadedEvents ?? await session.readEvents(0, logRevision);
+            if (session.seq !== logRevision || signal.aborted || busy.has(session)) return decision;
+            slimSources = new Map();
+            const wanted = new Set(cuts.filter(c => c.mode === "tool-slim").map(c => c.shadowedSeqs[0]));
+            for (const ev of events) {
+              if (ev.type === "tool/result" && wanted.has(ev.seq)) slimSources.set(ev.seq, ev.data);
+            }
+          }
           try {
-            commitBatch(session, turn, signal, cuts, committed, fresh);
-            // Cuts replace only tool rounds, never previous checkpoints. Search
+            commitBatch(session, turn, signal, cuts, committed, fresh, slimSources);
+            // Cuts replace only tool results or rounds, never previous checkpoints. Search
             // the old cards if this batch supplied no evidence for the question.
             beforeCommit = messages;
           } catch (error) {
@@ -500,10 +553,9 @@ export function apply(ctx, config) {
           }
         }
       }
-      // Use only verified tool pairs still on the surface. Append a cue to
-      // the pending turn without touching the existing cache prefix.
+      // Optional task-specific guidance notices (disabled by default to avoid interfering with model reasoning).
       const linked=compact.config.strategy==="auto";
-      if ((linked || compact.config.strategy === "balanced") && compact.config.autoRecall && pending?.id && pendingTask &&
+      if (config.taskGuidance && (linked || compact.config.strategy === "balanced") && compact.config.autoRecall && pending?.id && pendingTask &&
           !diagnostics.recallTokens && contextWindow && !signal.aborted && !busy.has(session) &&
           (beforeCommit || session.seq === logRevision) && !decision.messages.some(m=>m.source?.kind==="live-compact-build")) {
         const text = (linked?linkedBuildEvidence:buildEvidence)(session.deriveMessages(), pendingTask, pending.id);
@@ -522,12 +574,14 @@ export function apply(ctx, config) {
         }
       }
       const cautious=compact.config.strategy==="conservative";
-      const allowNotice=!cautious || committed.length>0 ||
-        session.deriveMessages().some(m=>m.source?.kind==="compact-checkpoint");
-      if (allowNotice && compact.config.autoRecall && pendingTask && contextWindow && !signal.aborted &&
+      const hasCompacted = () => session.deriveMessages().some(m =>
+        m.source?.kind === "compact-checkpoint" ||
+        (m.role === "tool" && m.content?.some(b => b.type === "text" && b.text && isSlimmedText(b.text))));
+      const allowNotice=!cautious || committed.length>0 || hasCompacted();
+      if (config.taskGuidance && allowNotice && compact.config.autoRecall && pendingTask && contextWindow && !signal.aborted &&
           !busy.has(session) && (beforeCommit || session.seq === logRevision) &&
           (totalTokens >= compact.config.minTokens || (allowNotice && sameRoute && totalTokens<contextWindow &&
-            totalTokens>=contextWindow*.4 && session.deriveMessages().some(m=>m.source?.kind==="compact-checkpoint"))) &&
+            totalTokens>=contextWindow*.4 && hasCompacted())) &&
           totalTokens < compact.config.stopTokens && diagnostics.after < contextWindow &&
           !decision.messages.some(m => m.source?.kind === "live-compact-format" || m.source?.kind === "live-compact-json" || m.source?.kind === "live-compact-state" || m.source?.kind === "live-compact-build" ||
             m.source?.kind === "live-compact-recall" && m.content?.some(b=>b.text?.includes("此前用户约定的 JSON 字段")))) {
@@ -556,13 +610,13 @@ export function apply(ctx, config) {
       }
       // A format reminder governs the final reply only. Keep the tool choice
       // with the host, and never advance an interrupted or repeated step.
-      if ((allowNotice || config.verificationAfterTools) && config.workReminders !== false && contextWindow && !signal.aborted && !busy.has(session) &&
+      if (((allowNotice && config.workReminders) || config.verificationAfterTools) && contextWindow && !signal.aborted && !busy.has(session) &&
           (beforeCommit || session.seq === logRevision) && diagnostics.after + 128 < contextWindow &&
           !decision.messages.some(m=>m.source?.kind==="live-compact-work") &&
           (pending || !decision.messages.length)) {
         const surface=beforeCommit ?? session.deriveMessages();
         const reserve=!pending&&config.verificationAfterTools&&verificationReserve(surface,config.verificationAfterTools);
-        const hint=reserve?{...reserve,phase:"reserve"}:workProgress(surface,pending);
+        const hint=reserve?{...reserve,phase:"reserve"}:(config.workReminders ? workProgress(surface,pending) : undefined);
         if (hint && (reserve || allowNotice && (!cautious || hint.phase==="failed" || hint.phase==="arguments"))) {
           const note=createUserMessage({source:{kind:"live-compact-work",form:"notice",summary:"Live Compact 任务进度",
             questionId:hint.questionId,phase:hint.phase},content:[{type:"text",text:hint.text}]});

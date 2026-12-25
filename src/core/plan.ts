@@ -16,6 +16,7 @@ import type { CanonicalItem, CutSpan, EngineMode } from "./types.js";
 import { isToolFailure } from "./cards.js";
 // Keep existing imports stable for protocol adapters and external consumers.
 export * from "./cards.js";
+export * from "./skeleton.js";
 
 const READ_TOOL_RE = /^(?:read|read_file|view_file|view_file_outline|view_code_item|cat|get_file|Read)$/i;
 
@@ -109,14 +110,14 @@ export function roundHasLongRead(
 
 export function lastCheckpointIndex(items: CanonicalItem[]): number {
   for (let i = items.length - 1; i >= 0; i -= 1) {
-    if (items[i]!.isCheckpoint) return i;
+    if (items[i]!.isCheckpoint || items[i]!.isSlimmed) return i;
   }
   return -1;
 }
 
 export function cutCrossesNewerCheckpoint(items: CanonicalItem[], end: number): boolean {
   for (let i = end + 1; i < items.length; i += 1) {
-    if (items[i]!.isCheckpoint) return true;
+    if (items[i]!.isCheckpoint || items[i]!.isSlimmed) return true;
   }
   return false;
 }

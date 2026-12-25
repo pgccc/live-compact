@@ -5,7 +5,7 @@
  * Preserves strict user/model alternation and functionCall/functionResponse pairing.
  */
 
-import { isCheckpointText } from "../core/plan.js";
+import { isCheckpointText, isSlimmedText } from "../core/plan.js";
 import { estimateJsonTokens, estimateTextTokens, fingerprintObject } from "../core/tokens.js";
 import type {
   CanonicalItem,
@@ -127,6 +127,7 @@ export const geminiAdapter: ProtocolAdapter = {
         role,
         isGenuineUserBoundary: role === "user" && hasUserText && !isCkpt,
         isCheckpoint: isCkpt,
+        isSlimmed: role === "tool" && isSlimmedText(text),
         toolCalls,
         toolResultIds,
         toolName,
@@ -170,6 +171,22 @@ export const geminiAdapter: ProtocolAdapter = {
       while (cursor < rep.start) {
         out.push(rawContents[cursor]!);
         cursor += 1;
+      }
+
+      if (rep.mode === "tool-slim" && rep.start === rep.end) {
+        const orig = rawContents[rep.start]!;
+        if (Array.isArray(orig.parts)) {
+          out.push({
+            ...orig,
+            parts: orig.parts.map((p) =>
+              p?.functionResponse
+                ? { ...p, functionResponse: { ...p.functionResponse, response: { output: rep.cardText } } }
+                : p,
+            ),
+          });
+          cursor = rep.end + 1;
+          continue;
+        }
       }
 
       const prevRole = out.length > 0 ? out[out.length - 1]!.role : undefined;

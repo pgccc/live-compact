@@ -253,7 +253,8 @@ try {
     import { appendFileSync } from "node:fs";
     export function apply(ctx) {
       ctx.on("session/event", (_, event) => {
-        if (event.type.startsWith("compaction/") || event.data?.source?.kind === "compact-checkpoint") {
+        if (event.type.startsWith("compaction/") || event.data?.source?.kind === "compact-checkpoint" ||
+            (event.type === "tool/result" && event.surfaceOp?.op === "replace")) {
           appendFileSync(${JSON.stringify(trace)}, JSON.stringify(event) + "\\n");
         }
       });
@@ -290,23 +291,22 @@ try {
   assert.ok(after.compression.originalTokens - before.compression.originalTokens > after.totalSavedTokens - before.totalSavedTokens);
   const events = (await readFile(trace, "utf8")).trim().split("\n").map(line => JSON.parse(line));
   assert.deepEqual(events.map(e => e.type), ["compaction/start",
-    "compaction/prune", "user/message", "compaction/prune", "user/message", "compaction/summary", "user/message", "compaction/end"]);
+    "compaction/prune", "tool/result", "compaction/prune", "tool/result", "compaction/summary", "tool/result", "compaction/end"]);
   const summary = events.at(-3).data;
   assert.ok(summary.compactionId);
   assert.equal(events.at(-1).data.error, undefined);
   const prices = events.filter(e => e.type === "compaction/prune" || e.type === "compaction/summary").map(e => e.data);
   assert.equal(prices.length, 3);
   const shadowed = prices.flatMap(p => p.shadowedSeqs);
-  assert.equal(shadowed.length, 6);
-  assert.equal(new Set(shadowed).size, 6);
+  assert.equal(shadowed.length, 3);
+  assert.equal(new Set(shadowed).size, 3);
   const tokens = prices.reduce((sum, p) => sum + p.shadowedTokenCount, 0);
-  assert.ok(summary.summary[0].text.startsWith(`本批 3 张卡，共替换 6 条历史记录，原文约 ${tokens} tokens。`));
+  assert.ok(summary.summary[0].text.startsWith(`本批 3 项，共替换 3 条历史记录，原文约 ${tokens} tokens。`));
   for (const id of batchRefs) assert.ok(summary.summary.some(block => block.text.includes(id)));
   for (const [i, event] of events.entries()) {
     if (event.type === "compaction/prune") continue;
-    if (event.type === "user/message") {
+    if (event.type === "tool/result") {
       const meter = events[i - 1];
-      assert.equal(event.data.source.compactionId, summary.compactionId);
       assert.equal(event.seq, meter.seq + 1);
       assert.ok(event.sourceEventSeqs.includes(meter.seq));
       assert.deepEqual(meter.data.shadowedRange, { start: event.surfaceOp.startSeq, end: event.surfaceOp.endSeq });
@@ -461,6 +461,8 @@ try {
   assert.match(JSON.stringify(rawResult),/399: INFO worker=5 status=ok/);
   assert.doesNotMatch(JSON.stringify(rawResult),/live-compact:status-runs/);
   assert.equal(JSON.parse(await readFile(join(dshHome,pkg.name,"stats.json"))).totalNewCuts,statusStats.totalNewCuts);
+  const encodedPatch=join(home,"status-encoded.json");
+  await writeFile(encodedPatch,JSON.stringify([{id:pkg.name,config:{contextWindow:200000,structuredEncoding:true}}]));
   for(const [kind,filename,line,exception] of [
     ["log","trace.log",i=>"INFO service=storage worker="+i+" attempts="+(i%3)+" dispatch completed normally","WARN delay outside threshold KEY685"],
     ["source","settings.ts",i=>"export const option"+i+" = { min: "+i+", max: "+(i+3)+", active: true } as const;","export function lookupKey() { return 685; }"],
@@ -470,7 +472,7 @@ try {
     await writeFile(join(home,filename),content.join("\n"));
     requests.length=0;
     readStatus=filename;
-    await cli("headless","--patch",statusPatch,"--session-id",ordinaryId,"Inspect "+filename+" for lookupKey or KEY685.");
+    await cli("headless","--patch",encodedPatch,"--session-id",ordinaryId,"Inspect "+filename+" for lookupKey or KEY685.");
     assert.equal(requests.length,2);
     const [a,b]=requests.map(r=>r.messages);
     assert.deepEqual(b.slice(0,a.length),a);
@@ -481,7 +483,7 @@ try {
     const metrics=JSON.parse(await readFile(join(dshHome,pkg.name,"stats.json"))).lastDecision;
     assert.equal(metrics.encoding,kind);
     assert.ok(metrics.encodedRows>=32);
-    await cli("headless","--patch",statusPatch,"--session-id",ordinaryId,"Continue.");
+    await cli("headless","--patch",encodedPatch,"--session-id",ordinaryId,"Continue.");
     assert.deepEqual(requests.at(-1).messages.slice(0,b.length),b);
   }
   console.log("structured log, source and compiler input pairs survived resume");

@@ -99,8 +99,8 @@ test("modes share hard protections and switch priority without retuning threshol
   assert.ok(choose([user("必须保留 src/a.ts"),...source,user("允许修改 src/a.ts"),user("下一步"),...tail]).length);
   const logs=pair("l","rg TODO","search result\n".repeat(200),"grep");
   const input=[...source,user("new goal"),...logs,...tail];
-  assert.equal(choose(input,"balanced")[0]?.start,0);
-  assert.equal(choose(input,"economy")[0]?.start,3);
+  assert.equal(choose(input,"balanced")[0]?.start,1);
+  assert.equal(choose(input,"economy")[0]?.start,4);
 });
 
 test("a different passing check cannot release unresolved evidence or a user constraint", () => {

@@ -106,13 +106,13 @@ test("larger target adjusts batch size while evidence, tail and the explicit car
     const cuts = planBatch(items, options, policy, () => 300, "dsh", false, undefined, diagnostics);
     return { ranges: cuts.map(c => [c.start, c.end]), diagnostics };
   };
-  assert.deepEqual(run(false, 3).ranges, [[0, 1]]);
-  assert.deepEqual(run(true, 3).ranges, [[0, 1], [4, 5], [6, 7]]);
+  assert.deepEqual(run(false, 3).ranges, [[1, 1]]);
+  assert.deepEqual(run(true, 3).ranges, [[1, 1], [5, 5], [7, 7]]);
   const capped = run(true, 2);
-  assert.deepEqual(capped.ranges, [[0, 1], [4, 5]]);
+  assert.deepEqual(capped.ranges, [[1, 1], [5, 5]]);
   assert.equal(capped.diagnostics.protectedTokens, 59000);
   assert.equal(capped.diagnostics.eligibleTokens, 39000);
-  assert.equal(capped.diagnostics.plannedSavings, 25400);
+  assert.equal(capped.diagnostics.plannedSavings, 25300);
   assert.equal(capped.diagnostics.reason, undefined);
 });
 
@@ -173,13 +173,13 @@ test("high pressure repacks a full batch by net savings, preserving the oldest r
   const {policy, diagnostics} = schedule(opts,83000,100000,Infinity,false,items);
   assert.ok(policy?.high);
   const cuts = planBatch(items,opts,policy,() => 300,"dsh",false,undefined,diagnostics);
-  assert.deepEqual(cuts.map(c=>c.start),[0,8,10]);
-  assert.equal(diagnostics.plannedSavings,6000+9900+9700-900);
+  assert.deepEqual(cuts.map(c=>c.start),[1,9,11]);
+  assert.equal(diagnostics.plannedSavings,5950+9850+9650-900);
   assert.ok(diagnostics.total-diagnostics.plannedSavings < 75000);
   const expensive = planBatch(items,opts,policy,text=>text.includes("file4")?5500:300,"dsh");
-  assert.ok(!expensive.some(c=>c.start===8));
+  assert.ok(!expensive.some(c=>c.start===9));
   const capped = planBatch(items,{...opts,maxCutsPerTurn:1},policy,()=>300,"dsh");
-  assert.deepEqual(capped.map(c=>c.start),[8]);
+  assert.deepEqual(capped.map(c=>c.start),[9]);
 });
 
 test("an already sufficient high-pressure batch does not skip later checkpoints for marginal gains", () => {
@@ -188,5 +188,5 @@ test("an already sufficient high-pressure batch does not skip later checkpoints 
   const {policy} = schedule(opts,79000,100000,Infinity,false,items);
   assert.ok(policy?.high);
   const cuts = planBatch(items,opts,policy,()=>300,"dsh");
-  assert.deepEqual(cuts.map(c=>c.start),[0,2,4]);
+  assert.deepEqual(cuts.map(c=>c.start),[1,3,5]);
 });

@@ -1,9 +1,9 @@
 import type { ToolRound } from "./plan.js";
 import { statusRuns, statusCard } from "./status-runs.js";
 import { taskState, isRead } from "./task-state.js";
-import { buildCard, finishedToolRounds, isBalanced, isToolFailure, lastCheckpointIndex } from "./plan.js";
+import { buildCard, buildSlimToolResult, finishedToolRounds, isBalanced, isToolFailure, lastCheckpointIndex, SLIM_MARK } from "./plan.js";
 import { generateRefId } from "./shadow.js";
-import type { CanonicalItem, CutSpan, LiveCompactConfig } from "./types.js";
+import type { CanonicalItem, CutMode, CutSpan, LiveCompactConfig } from "./types.js";
 
 export const FALLBACK_WINDOW = 128_000;
 // Static callers retain the old working set. Adaptive hosts with a route-bound
@@ -41,6 +41,7 @@ export interface ScheduleDiagnostics {
   protectedTokens?: number;
   eligibleTokens?: number;
   plannedSavings?: number;
+  slimmed?: boolean;
 }
 
 function windowSize(cfg: LiveCompactConfig, capacity?: number): number {
@@ -67,7 +68,7 @@ export function maySchedule(cfg: LiveCompactConfig, total: number, capacity?: nu
 // Derive from the visible history so retries, restarts and forks have no external
 // counter to invalidate. A single unusually large result cannot skew the median.
 function recentGrowth(items: CanonicalItem[]): number {
-  const floor = items.findLastIndex(it => it.isCheckpoint || it.isGenuineUserBoundary);
+  const floor = items.findLastIndex(it => it.isCheckpoint || it.isSlimmed || it.isGenuineUserBoundary);
   const tail = items.slice(floor + 1);
   const sample = finishedToolRounds(tail).slice(-3);
   if (sample.length < 3 || sample.some(r => !Number.isFinite(r.tokens) || r.tokens <= 0 ||
@@ -75,10 +76,18 @@ function recentGrowth(items: CanonicalItem[]): number {
   return sample.map(r => r.tokens).sort((a, b) => a - b)[1]!;
 }
 
+// Count completed tool rounds since the latest real user boundary so short
+// mid-turn tool chains can finish uninterrupted before compacting at the turn boundary.
+function roundsInCurrentTurn(items: CanonicalItem[]): number {
+  const userIdx = items.findLastIndex(it => it.isGenuineUserBoundary);
+  const slice = userIdx >= 0 ? items.slice(userIdx + 1) : items;
+  return finishedToolRounds(slice).length;
+}
+
 /** Evaluate once per step, after replay. Actual occupancy always determines evidence protection. */
 export function schedule(cfg: LiveCompactConfig, total: number, capacity?: number,
                          elapsed = Infinity, highWater = false, items: CanonicalItem[] = [],
-                         meter?: { growthScale?: number; recoverOverflow?: boolean; modelWindow?: boolean }):
+                         meter?: { growthScale?: number; recoverOverflow?: boolean; modelWindow?: boolean; turnBoundary?: boolean }):
                          { policy?: Pressure; diagnostics: ScheduleDiagnostics } {
   const window = windowSize(cfg, capacity);
   const diagnostics: ScheduleDiagnostics = {
@@ -109,6 +118,16 @@ export function schedule(cfg: LiveCompactConfig, total: number, capacity?: numbe
   // successful reply. Never re-cut the very same step, even on retry.
   const overflow = meter?.recoverOverflow && total >= window && elapsed >= 1;
   if (cooling && !advance && !overflow) return { diagnostics: { ...diagnostics, reason: "cooldown" } };
+
+  // Avoid interrupting the model's active thinking/tool-calling cycle mid-turn.
+  // Defer non-emergency compaction until the next turn boundary (after the model finishes replying),
+  // unless an autonomous single-turn loop grows unusually long (>= 10 tool rounds).
+  if (cfg.compactAtTurnBoundary && meter?.turnBoundary === false && !emergency && !advance && !overflow) {
+    const turnRounds = roundsInCurrentTurn(items);
+    if (turnRounds < 10) {
+      return { diagnostics: { ...diagnostics, reason: "mid-turn-wait" } };
+    }
+  }
 
   const minimum = high ? Math.max(cfg.chunkMin, Math.min(cfg.batchMinSavings, Math.ceil(window * .05)))
     : cfg.batchMinSavings;
@@ -170,11 +189,200 @@ function requiredContext(it: CanonicalItem): string | undefined {
 }
 
 export interface PlannedCut extends CutSpan {
+  mode?: CutMode;
   exactLog?: boolean;
   refId: string;
   text: string;
   cardTokens: number;
   saved: number;
+}
+
+/**
+ * Tier 1: In-place tool payload slimming.
+ * Replaces only older individual `tool` result payloads with structured code/search/log
+ * skeletons while keeping all assistant reasoning text, tool calls, and role alternation intact.
+ */
+function planSlimBatch(
+  items: CanonicalItem[],
+  rounds: ToolRound[],
+  cfg: LiveCompactConfig,
+  policy: Pressure,
+  minSavings: number,
+  estimate: (text: string) => number,
+  prefix: "dsh" | "cut",
+  localRecallOnly: boolean,
+  state: ReturnType<typeof taskState>,
+  boundary: number,
+  active: ReadonlySet<string>,
+  duplicates: ReadonlySet<CanonicalItem>,
+  rereads: ReadonlySet<CanonicalItem> | undefined,
+  preserveUntil: number,
+  careful: boolean,
+  diagnostics: ScheduleDiagnostics | undefined,
+  eligible: ToolRound[] | undefined,
+): { planned: PlannedCut[]; saved: number; excluded: string } {
+  type SlimEntry = {
+    index: number;
+    item: CanonicalItem;
+    required: string;
+    exactLog?: string;
+    pointerOnly: boolean;
+  };
+  type SlimGroup = {
+    startRound: number;
+    endRound: number;
+    tokens: number;
+    priority: number;
+    pointerOnly: boolean;
+    entries: SlimEntry[];
+  };
+  const oldestFirst = policy.high || policy.target >= cfg.chunkMax;
+  const groups: SlimGroup[] = [];
+  let excluded = "protected-evidence";
+
+  nextRound: for (const round of rounds.slice(0, -policy.keep)) {
+    const { start, end, tokens } = round;
+    if (start < preserveUntil || !isBalanced(items, start, end)) continue;
+    const span = items.slice(start, end + 1);
+    if (span.some(it => it.isCheckpoint || it.isSlimmed || it.hasAttachment || it.foldedLog ||
+      (it.role !== "tool" && it.role !== "assistant") ||
+      it.toolCalls.some(c => criticalTool.test(c.name) || mutation.test(c.command)))) continue;
+
+    // Only slim individual single-result tool items so tool_call/tool_result pairing stays 1:1 intact.
+    const tools = span
+      .map((it, offset) => ({ it, index: start + offset }))
+      .filter(({ it }) => it.role === "tool");
+    if (!tools.length || tools.some(({ it }) => it.toolResultIds.length !== 1)) continue;
+
+    const toolEntries: SlimEntry[] = [];
+    for (const { it, index } of tools) {
+      const excerpt = requiredContext(it);
+      if (excerpt === undefined || excerpt.length > DIAGNOSTIC_BUDGET) continue nextRound;
+      const exactLog = prefix === "dsh" && !excerpt ? statusRuns(it) : undefined;
+      toolEntries.push({ index, item: it, required: excerpt, exactLog, pointerOnly: false });
+    }
+
+    const toolItems = toolEntries.map(t => t.item);
+    const duplicate = toolItems.every(it => duplicates.has(it));
+    const exactLogs = toolEntries.every(t => !!t.exactLog);
+    const noisy = exactLogs || duplicate || toolItems.every(it => lowValue.test(it.toolName ?? "") ||
+      searchCommand.test(it.command ?? "") || (!read.test(it.toolName ?? "") && passed.test(it.text)));
+
+    if (toolItems.some(it => {
+      const cmd = it.command;
+      if (!cmd || duplicates.has(it)) return false;
+      return active.has(cmd);
+    })) continue;
+
+    // Protect edited/constrained/current files, post-cut re-reads, and (outside emergency) compact anchor specs.
+    if (toolItems.some(it => state.activeRead(it) || rereads?.has(it))) continue;
+    if (!policy.emergency && !duplicate && toolItems.some(it => state.anchorRead(it))) continue;
+    if (careful && !duplicate && !exactLogs && toolItems.some(isRead)) continue;
+    if (cfg.strategy === "conservative" && !noisy && !policy.emergency) continue;
+
+    const oversized = toolItems.some(it => it.tokens > cfg.pointerTokens);
+    if (diagnostics) diagnostics.protectedTokens! -= tokens;
+    if (policy.largeOnly && !(oversized && noisy)) {
+      excluded = "large-only";
+      continue;
+    }
+    if (tokens > cfg.chunkMax && !oversized) {
+      excluded = "chunk-limit";
+      continue;
+    }
+
+    const roundEntries = toolEntries
+      .filter(e => e.item.tokens >= cfg.chunkMin || oversized)
+      .map(e => ({ ...e, pointerOnly: oversized && noisy && !e.required }));
+    if (!roundEntries.length) {
+      excluded = "insufficient-savings";
+      continue;
+    }
+
+    eligible?.push(round);
+    if (diagnostics) diagnostics.eligibleTokens! += tokens;
+    const verified = toolItems.every(it => state.verificationLogs.has(it));
+    const finished = toolItems.some(it => state.resolved.has(it));
+    let priority = (end < boundary ? 0 : 3) + (duplicate ? 0 : noisy ? 1 : 2);
+    if (cfg.strategy === "economy") priority = duplicate ? 0 : noisy || verified ? 1 : 2;
+    if (cfg.strategy === "auto" && finished && verified) priority = 0;
+    if (oldestFirst) priority = 0;
+
+    // Group contiguous eligible rounds up to chunkMax so maxCutsPerTurn budgets
+    // contiguous compaction groups identically to Tier 2, while slimming each tool in-place.
+    const last = groups.at(-1);
+    const pointerOnly = oversized && noisy && roundEntries.every(e => !e.required);
+    if (
+      last &&
+      last.endRound + 1 === start &&
+      last.tokens + tokens <= cfg.chunkMax &&
+      !oversized &&
+      !last.pointerOnly &&
+      last.priority === priority
+    ) {
+      last.endRound = end;
+      last.tokens += tokens;
+      last.entries.push(...roundEntries);
+    } else {
+      groups.push({ startRound: start, endRound: end, tokens, priority, pointerOnly, entries: roundEntries });
+    }
+  }
+
+  const plannedGroups: Array<{ cuts: PlannedCut[]; saved: number; start: number }> = [];
+  let saved = 0;
+  for (const group of groups.sort((a, b) => a.priority - b.priority || a.startRound - b.startRound)) {
+    if (group.tokens < cfg.chunkMin) continue;
+    let replace: (typeof plannedGroups)[number] | undefined;
+    if (plannedGroups.length === cfg.maxCutsPerTurn) {
+      const preserveFirst = policy.high && !policy.emergency && saved >= minSavings && plannedGroups.length > 1;
+      const pool = preserveFirst ? plannedGroups.slice(1) : plannedGroups;
+      replace = pool.reduce((a, b) => a.saved < b.saved ? a : b);
+      if (group.tokens <= replace.saved) continue;
+    }
+    const groupCuts: PlannedCut[] = [];
+    let groupSaved = 0;
+    for (const entry of group.entries) {
+      const refId = generateRefId(prefix);
+      const text = entry.exactLog
+        ? `${SLIM_MARK} 引用编号: ${refId}\n连续相同日志行已按行号区间折叠，保留全部变化，原文已本地备份。\n\n${entry.exactLog}`
+        : buildSlimToolResult(entry.item, {
+            refId,
+            localRecallOnly,
+            requiredEvidence: entry.required || undefined,
+          });
+      const cardTokens = estimate(text);
+      const gain = entry.item.tokens - cardTokens;
+      if (!Number.isSafeInteger(cardTokens) || cardTokens <= 0 || gain < cfg.chunkMin) continue;
+      groupCuts.push({
+        start: entry.index,
+        end: entry.index,
+        tokens: entry.item.tokens,
+        gain,
+        mode: "tool-slim",
+        pointerOnly: entry.pointerOnly,
+        refId,
+        text,
+        cardTokens,
+        saved: gain,
+        ...(entry.exactLog && { exactLog: true }),
+      });
+      groupSaved += gain;
+    }
+    if (!groupCuts.length || groupSaved < cfg.chunkMin) continue;
+    if (replace) {
+      if (groupSaved <= replace.saved) continue;
+      saved -= replace.saved;
+      plannedGroups.splice(plannedGroups.indexOf(replace), 1);
+    }
+    plannedGroups.push({ cuts: groupCuts, saved: groupSaved, start: groupCuts[0]!.start });
+    saved += groupSaved;
+    const stopFloor = Math.max(policy.relief ?? policy.minimum, minSavings);
+    if (saved >= policy.target ||
+        (saved >= stopFloor && plannedGroups.length === cfg.maxCutsPerTurn)) break;
+  }
+
+  const planned = plannedGroups.flatMap(g => g.cuts);
+  return { planned, saved, excluded };
 }
 
 /** Group contiguous, complete tool rounds. Never span a message boundary or checkpoint.
@@ -217,6 +425,42 @@ export function planBatch(items: CanonicalItem[], cfg: LiveCompactConfig, policy
     seen.add(key);
   }
 
+  // Tier 1 (default): prefer in-place tool payload slimming to keep assistant reasoning and tool calls intact.
+  // After an existing compaction point (floor >= 0) and below emergency (<85%), require incremental
+  // slimming savings to reach at least batchMinSavings so 1-2 small files don't repeatedly bust a warm prefix.
+  const repeatMin = floor >= 0 && !policy.emergency ? Math.max(policy.minimum, cfg.batchMinSavings) : policy.minimum;
+  if (cfg.preserveThinking) {
+    const slimEligible: ToolRound[] = [];
+    const slim = planSlimBatch(
+      items, rounds, cfg, policy, repeatMin, estimate, prefix, localRecallOnly,
+      state, boundary, active, duplicates, rereads, preserveUntil, careful,
+      diagnostics, slimEligible,
+    );
+    if (slim.saved >= repeatMin && slim.planned.length > 0) {
+      if (eligible) eligible.push(...slimEligible);
+      if (diagnostics) {
+        diagnostics.plannedSavings = slim.saved;
+        diagnostics.slimmed = true;
+      }
+      return slim.planned.sort((a, b) => a.start - b.start);
+    }
+    if (floor >= 0 && !policy.emergency && slim.planned.length > 0 && slim.saved < repeatMin) {
+      if (diagnostics) {
+        diagnostics.plannedSavings = slim.saved;
+        diagnostics.reason = "insufficient-savings";
+      }
+      return [];
+    }
+    // Reset counters before falling back to Tier 2 span compaction.
+    if (diagnostics) {
+      diagnostics.eligibleTokens = 0;
+      diagnostics.protectedTokens = rounds.reduce((sum, r) => sum + r.tokens, 0);
+      diagnostics.plannedSavings = 0;
+    }
+  }
+
+  // Tier 2 fallback: contiguous span compaction (used when Tier 1 cannot yield minimum savings,
+  // e.g. many small tool rounds, multi-result blocks, or explicit preserveThinking=false).
   // Once a newer checkpoint lands, earlier rounds cannot be revisited. Drain
   // a backlog in order and merge adjacent eligible rounds across noise classes.
   const oldestFirst = policy.high || policy.target >= cfg.chunkMax;
@@ -226,12 +470,11 @@ export function planBatch(items: CanonicalItem[], cfg: LiveCompactConfig, policy
     const { start, end, tokens } = round;
     if (start < preserveUntil || !isBalanced(items, start, end)) continue;
     const span = items.slice(start, end + 1);
-    if (span.some(it => it.isCheckpoint || it.hasAttachment || it.foldedLog ||
+    if (span.some(it => it.isCheckpoint || it.isSlimmed || it.hasAttachment || it.foldedLog ||
       (it.role !== "tool" && it.role !== "assistant") ||
       it.toolCalls.some(c => criticalTool.test(c.name) || mutation.test(c.command)))) continue;
-    // Keep visible explanations and progress in their original position.
-    // Never extract hidden reasoning into a card.
-    if(prefix==="dsh" && span.some(it=>it.role==="assistant"&&it.text.trim()&&!pinnedText.has(it.text)))continue;
+    // Keep visible assistant reasoning/conclusions intact across all protocols outside emergency pressure.
+    if((prefix==="dsh" || !policy.emergency) && span.some(it=>it.role==="assistant"&&it.text.trim()&&!pinnedText.has(it.text)))continue;
     const tools = span.filter(it => it.role === "tool");
     if (!tools.length) continue;
     let required = "";
@@ -254,6 +497,7 @@ export function planBatch(items: CanonicalItem[], cfg: LiveCompactConfig, policy
     // protects unique source reads. Successful verification can release that
     // additional protection, never the original failure or a mutation.
     if (tools.some(it => state.activeRead(it) || rereads?.has(it))) continue;
+    if (!policy.emergency && !duplicate && tools.some(it => state.anchorRead(it))) continue;
     if (careful && !duplicate && !logs && tools.some(isRead)) continue;
     if (cfg.strategy === "conservative" && !noisy && !policy.emergency) continue;
     const oversized = tools.some(it => it.tokens > cfg.pointerTokens);
@@ -319,7 +563,7 @@ export function planBatch(items: CanonicalItem[], cfg: LiveCompactConfig, policy
       planned.splice(planned.indexOf(replace), 1);
     }
     const { start, end, tokens, pointerOnly } = group;
-    planned.push({start, end, tokens, pointerOnly, gain, refId, text: card.text, cardTokens, saved: gain,
+    planned.push({start, end, tokens, pointerOnly, mode: "span", gain, refId, text: card.text, cardTokens, saved: gain,
       ...(group.logs&&{exactLog:true})});
     saved += gain;
     if (saved >= policy.target ||

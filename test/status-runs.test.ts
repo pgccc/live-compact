@@ -37,7 +37,7 @@ test("exact runs preserve boundaries, unique transitions and their order",()=>{
     assert.equal(statusRuns(logs(value)[1]!),undefined);
 });
 test("conservative folding preserves visible model decisions and never folds a protected log",()=>{
-  const cfg=resolveConfig({strategy:"conservative",chunkMin:1},{});
+  const cfg=resolveConfig({strategy:"conservative",chunkMin:1,preserveThinking:false},{});
   const plan=(items:ReturnType<typeof logs>,pending?:string)=>planBatch(items,cfg,
     {keep:1,minimum:100,target:100,high:true,emergency:true,largeOnly:false},()=>100,"dsh",false,pending);
   assert.equal(plan(logs()).length,1);
@@ -48,6 +48,12 @@ test("conservative folding preserves visible model decisions and never folds a p
   repeated[2]!.text="Different plan";
   assert.deepEqual(plan(repeated),[]);
   assert.deepEqual(plan(logs("INFO ERROR broken")),[]);
+  // With default preserveThinking=true, assistant text is never removed so the log can still slim in-place.
+  const slimCfg=resolveConfig({strategy:"conservative",chunkMin:1},{});
+  const slimmed=planBatch(repeated,slimCfg,{keep:1,minimum:100,target:100,high:true,emergency:true,largeOnly:false},()=>100,"dsh");
+  assert.equal(slimmed.length,1);
+  assert.equal(slimmed[0]!.mode,"tool-slim");
+  assert.equal(slimmed[0]!.start,1);
 });
 
 function receipt(){
@@ -125,8 +131,9 @@ test("after history planning only conservative mode can shrink oversized reversi
   call.content=[{type:"tool-call",name:"read",id:"call",arguments:JSON.stringify({file_path:"source.ts"})}];
   result.content=[{type:"text",text:["<path>source.ts</path>","<type>file</type>","<content>",
     ...rows.map((line,i)=>(i+1)+": "+line),"","(End of file - total 140 lines)","</content>"].join("\n")}];
-  const run=(strategy:"conservative"|"auto",fallback:boolean)=>new DshCompact({shadowDir,strategy})
+  const run=(strategy:"conservative"|"auto",fallback:boolean,structuredEncoding=true)=>new DshCompact({shadowDir,strategy,structuredEncoding})
     .prepareStatus("oversized",messages,nodesFor(messages),39000,32000,()=>2600,fallback);
+  assert.equal(run("conservative",true,false),undefined);
   assert.equal(run("auto",true),undefined);
   assert.equal(run("conservative",false),undefined);
   const cut=run("conservative",true)!;

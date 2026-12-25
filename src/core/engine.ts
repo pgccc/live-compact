@@ -22,6 +22,7 @@ import { fingerprintObject, modelLabel, resolveEngineMode, sha256Hex } from "./t
 import type {
   CanonicalItem,
   CompactOutcome,
+  CutMode,
   DecisionDiagnostics,
   CutRecord,
   CutSpan,
@@ -65,10 +66,11 @@ interface WorkingSlice {
   /** Original wire index range [origStart..origEnd] represented by this slice. */
   origStart: number;
   origEnd: number;
-  /** Present if this slice is a replacement checkpoint. */
+  /** Present if this slice is a replacement checkpoint or slimmed tool payload. */
   replacement?: {
     cardText: string;
     refId: string;
+    mode?: CutMode;
     migratedCacheControl?: Record<string, unknown>;
   };
 }
@@ -206,23 +208,35 @@ export class LiveCompactEngine {
       const origEnd = slices[endIdx]!.origEnd;
       const migratedCache = findCacheControlInSpan(view.items, origStart, origEnd);
       const ckptTokens = adapter.estimateCheckpointTokens(cut.cardText);
+      const isToolSlim = cut.mode === "tool-slim" && cut.spanLength === 1;
+      const origItem = slices[matchedStart]!.item;
 
-      const syntheticItem: CanonicalItem = {
-        wireIndex: origStart,
-        role: "checkpoint",
-        isGenuineUserBoundary: false,
-        isCheckpoint: true,
-        toolCalls: [],
-        toolResultIds: [],
-        isError: false,
-        text: cut.cardText,
-        reasoningText: "",
-        tokens: ckptTokens,
-        cacheControl: migratedCache,
-        fingerprint: fingerprintObject({ cutId: cut.cutId, cardText: cut.cardText }),
-        balancedBefore: true,
-        balancedAfter: true,
-      };
+      const syntheticItem: CanonicalItem = isToolSlim
+        ? {
+            ...origItem,
+            text: cut.cardText,
+            reasoningText: "",
+            tokens: ckptTokens,
+            isSlimmed: true,
+            cacheControl: migratedCache,
+            fingerprint: fingerprintObject({ cutId: cut.cutId, cardText: cut.cardText }),
+          }
+        : {
+            wireIndex: origStart,
+            role: "checkpoint",
+            isGenuineUserBoundary: false,
+            isCheckpoint: true,
+            toolCalls: [],
+            toolResultIds: [],
+            isError: false,
+            text: cut.cardText,
+            reasoningText: "",
+            tokens: ckptTokens,
+            cacheControl: migratedCache,
+            fingerprint: fingerprintObject({ cutId: cut.cutId, cardText: cut.cardText }),
+            balancedBefore: true,
+            balancedAfter: true,
+          };
 
       slices.splice(matchedStart, cut.spanLength, {
         item: syntheticItem,
@@ -231,6 +245,7 @@ export class LiveCompactEngine {
         replacement: {
           cardText: cut.cardText,
           refId: cut.refId,
+          mode: cut.mode,
           migratedCacheControl: migratedCache,
         },
       });
@@ -276,7 +291,10 @@ export class LiveCompactEngine {
     const initialTotal = view.overheadTokens + initialItems.reduce((sum, it) => sum + it.tokens, 0);
     const evaluation = cfg.continuity ? schedule(cfg, initialTotal, meta.contextWindow ?? meta.prices?.contextWindow,
       previousCut?.committedRounds === undefined ? Infinity : originalRounds - previousCut.committedRounds,
-      previousCut?.highWater, initialItems, { modelWindow: cfg.adaptive }) : undefined;
+      previousCut?.highWater, initialItems, {
+        modelWindow: cfg.adaptive,
+        turnBoundary: Boolean(initialItems.at(-1)?.isGenuineUserBoundary),
+      }) : undefined;
     const policy = evaluation?.policy;
     const decision: DecisionDiagnostics = evaluation?.diagnostics ?? { total: initialTotal };
     if (rereads) decision.readsAfterCut = rereads.size;
@@ -370,10 +388,10 @@ export class LiveCompactEngine {
 
       if (!candidate) break;
 
-      // Ensure candidate span contains only untouched original items (never re-cuts a checkpoint)
+      // Ensure candidate span contains only untouched original items (never re-cuts a checkpoint/slimmed tool)
       let containsCheckpoint = false;
       for (let i = candidate.start; i <= candidate.end; i += 1) {
-        if (slices[i]!.replacement || slices[i]!.item.isCheckpoint) {
+        if (slices[i]!.replacement || slices[i]!.item.isCheckpoint || slices[i]!.item.isSlimmed) {
           containsCheckpoint = true;
           break;
         }
@@ -413,8 +431,12 @@ export class LiveCompactEngine {
       const savedTokens = candidate.tokens - cardTokens;
 
       removed += candidate.end - candidate.start;
+      const cutMode: CutMode | undefined = next?.mode;
+      const isToolSlim = cutMode === "tool-slim" && candidate.start === candidate.end;
+      const origItem = slices[candidate.start]!.item;
       const record: CutRecord = {
         ...(policy ? { committedRounds: originalRounds, highWater: policy.high } : {}),
+        ...(cutMode ? { mode: cutMode } : {}),
         cutId: randomUUID(),
         refId,
         createdAt: new Date().toISOString(),
@@ -431,22 +453,32 @@ export class LiveCompactEngine {
         pointerOnly: Boolean(candidate.pointerOnly),
       };
 
-      const syntheticItem: CanonicalItem = {
-        wireIndex: origStart,
-        role: "checkpoint",
-        isGenuineUserBoundary: false,
-        isCheckpoint: true,
-        toolCalls: [],
-        toolResultIds: [],
-        isError: false,
-        text: card.text,
-        reasoningText: "",
-        tokens: cardTokens,
-        cacheControl: migratedCache,
-        fingerprint: fingerprintObject({ cutId: record.cutId, cardText: card.text }),
-        balancedBefore: true,
-        balancedAfter: true,
-      };
+      const syntheticItem: CanonicalItem = isToolSlim
+        ? {
+            ...origItem,
+            text: card.text,
+            reasoningText: "",
+            tokens: cardTokens,
+            isSlimmed: true,
+            cacheControl: migratedCache,
+            fingerprint: fingerprintObject({ cutId: record.cutId, cardText: card.text }),
+          }
+        : {
+            wireIndex: origStart,
+            role: "checkpoint",
+            isGenuineUserBoundary: false,
+            isCheckpoint: true,
+            toolCalls: [],
+            toolResultIds: [],
+            isError: false,
+            text: card.text,
+            reasoningText: "",
+            tokens: cardTokens,
+            cacheControl: migratedCache,
+            fingerprint: fingerprintObject({ cutId: record.cutId, cardText: card.text }),
+            balancedBefore: true,
+            balancedAfter: true,
+          };
 
       slices.splice(candidate.start, record.spanLength, {
         item: syntheticItem,
@@ -455,6 +487,7 @@ export class LiveCompactEngine {
         replacement: {
           cardText: card.text,
           refId,
+          mode: cutMode,
           migratedCacheControl: migratedCache,
         },
       });
@@ -471,6 +504,7 @@ export class LiveCompactEngine {
         agent: meta.agent ?? "unknown",
         model: modelLabel(meta.model ?? ""),
         refId,
+        mode: cutMode ?? "span",
         origRange: [origStart, origEnd],
         originalTokens: candidate.tokens,
         cardTokens,
@@ -500,6 +534,7 @@ export class LiveCompactEngine {
         end: s.origEnd,
         cardText: s.replacement!.cardText,
         refId: s.replacement!.refId,
+        mode: s.replacement!.mode,
         migratedCacheControl: s.replacement!.migratedCacheControl,
       }));
 
@@ -511,7 +546,7 @@ export class LiveCompactEngine {
     // The original question, prior checkpoints and tool pairings stay intact.
     for (const ins of insertions) {
       replacements.push({start: ins.before, end: ins.before - 1, cardText: ins.text,
-        refId: "", migratedCacheControl: undefined});
+        refId: "", mode: undefined, migratedCacheControl: undefined});
     }
     const totalAfter =
       autoRecallTokens + view.overheadTokens + slices.reduce((acc, s) => acc + s.item.tokens, 0);

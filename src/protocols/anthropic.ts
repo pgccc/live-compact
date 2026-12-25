@@ -9,7 +9,7 @@
  * - cache_control breakpoint migration from cut spans onto the replacement checkpoint block.
  */
 
-import { isCheckpointText } from "../core/plan.js";
+import { isCheckpointText, isSlimmedText } from "../core/plan.js";
 import { estimateJsonTokens, estimateTextTokens, fingerprintObject } from "../core/tokens.js";
 import type {
   CanonicalItem,
@@ -183,6 +183,7 @@ export const anthropicAdapter: ProtocolAdapter = {
         role: parts.role,
         isGenuineUserBoundary: parts.isGenuineUserBoundary,
         isCheckpoint: parts.isCheckpoint,
+        isSlimmed: parts.role === "tool" && isSlimmedText(parts.text),
         toolCalls: parts.toolCalls,
         toolResultIds: parts.toolResultIds,
         toolName: parts.toolName,
@@ -227,6 +228,20 @@ export const anthropicAdapter: ProtocolAdapter = {
       while (cursor < rep.start) {
         out.push(rawMessages[cursor]!);
         cursor += 1;
+      }
+
+      if (rep.mode === "tool-slim" && rep.start === rep.end) {
+        const orig = rawMessages[rep.start]!;
+        if (Array.isArray(orig.content)) {
+          out.push({
+            ...orig,
+            content: orig.content.map((block) =>
+              block?.type === "tool_result" ? { ...block, content: rep.cardText } : block,
+            ),
+          });
+          cursor = rep.end + 1;
+          continue;
+        }
       }
 
       const prevRole = out.length > 0 ? out[out.length - 1]!.role : undefined;

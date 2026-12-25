@@ -13,6 +13,16 @@
 
 Use `--context-window N` with `run` or `start` to override capacity. The main engine uses configuration, request metadata, the adaptive pricing catalog, then a 128,000 fallback. Proxy and SDK settings include `contextWindow`, `cooldownSteps`, `batchMinSavings` and `continuity`. Set `LIVE_COMPACT_CONTINUITY=false` for the old selection policy. The single-result AGY hook only applies evidence protection. Keep host compaction enabled since protected evidence can exceed the available space. See the offline replay. Earlier cost studies used a different policy.
 
+## Thinking-preserving slimming and turn-boundary scheduling
+
+`preserveThinking` (`LIVE_COMPACT_PRESERVE_THINKING`) and `compactAtTurnBoundary` (`LIVE_COMPACT_TURN_BOUNDARY`) are enabled by default across DSH and all four proxy protocols (Responses, Messages, Chat, Gemini):
+
+1. **Tier 1 in-place tool slimming first.** Routine and high-pressure scheduling prefers slimming individual `tool_result` items in place (marked `[live-compact:slim]`) while keeping every assistant message and `tool_call` intact, without inserting synthetic turns. Multi-turn span cards (Tier 2) are used only when in-place slimming cannot meet the minimum savings. Slimmed items act as monotonic checkpoint boundaries for prefix-cache stability.
+2. **Multi-language skeletonizer with verbatim core declarations.** `src/core/skeleton.ts` unwraps DSH `<path>/<content>` envelopes and sequential line prefixes, generating structural skeletons for source code, search listings, JSON/YAML/TOML, Markdown, and logs. Compact core declarations are inlined verbatim with original line numbers to minimize redundant re-reads and recalls.
+3. **Anchor and symbol-definition protection.** Outside emergency pressure, compact contract files (`types.*`, `*.d.ts`, `schema.*`, `package.json`, `tsconfig.json`, `AGENTS.md`, `README.md`), repeatedly cited files, and files defining symbols named in the active user prompt are protected automatically.
+4. **Turn-boundary deferral and incremental savings floor.** Outside emergency or predicted overflow, when a turn is mid-tool-chain (`turnBoundary === false`), scheduling returns `mid-turn-wait` to avoid breaking model reasoning rhythm. Repeat incremental slimming after an existing checkpoint requires net savings of at least `batchMinSavings`.
+5. **Denoised defaults.** Numeric template encoding (`structuredEncoding` / `LIVE_COMPACT_STRUCTURED_ENCODING`) and DSH standalone reminders (`workReminders`, `taskGuidance`) default to `false`. DSH headroom accounting deducts transient `reasoningTokens` so long thinking chains do not inflate growth estimates.
+
 ## Scheduling and diagnostics
 
 By default the median size of the last three complete tool rounds after the latest question or checkpoint projects growth up to three rounds ahead. Insufficient samples preserve the static policy. Above the routine merge threshold a projection of 85% raises the target, and 95% permits an earlier batch after two rounds. Following a high-pressure or early batch, early action requires impending overflow from below capacity after at least half a cooldown and three rounds. Actual occupancy controls evidence protection. Cost gates and card limits still apply. Use `--no-predictive` with `run` or `start`, `predictive: false` in configuration or `LIVE_COMPACT_PREDICTIVE=false`.
@@ -131,7 +141,7 @@ DSH verifies numbered read envelopes and matches the explicit source file before
 
 `live-compact status --period 7d` separates steps without new cuts (including replays) from inspection failures. Choose `today`, `7d` or `30d`. Reasons default to seven local calendar days. In `status --json`, see `compression[].stats.diagnostics.skipped` and `failures`. In `stats --json`, `stats.diagnostics` retains daily reason codes and counts for 30 days from upgrade.
 
-Low pressure, cooldown, evidence protection and cache cost can defer a cut. For backup or ledger failures, check permissions, disk space and the cleanup preview. The proxy attempts to forward the original bytes and encoding after inspection fails. The `x-live-compact-status` header then reads `inspection-failed:<stage>` with decode, parse, prices, engine or serialize. Ordinary passthrough retains its original status.
+Low pressure, cooldown, evidence protection, turn-boundary waits (`mid-turn-wait`) and cache cost can defer a cut. For backup or ledger failures, check permissions, disk space and the cleanup preview. The proxy attempts to forward the original bytes and encoding after inspection fails. The `x-live-compact-status` header then reads `inspection-failed:<stage>` with decode, parse, prices, engine or serialize. Ordinary passthrough retains its original status.
 
 Upgrade all writers sharing a directory. A separate `.stats-lock` protects updates. Each instance queues up to 4,096 events in memory and retries contention asynchronously up to 60 times. Forced exit can lose pending counts. Failed writes warn without interrupting forwarding. The proxy health endpoint and `status --json` expose `statsWriter.pending` and `statsWriter.dropped` since startup. Request and usage updates are separate events.
 
@@ -218,7 +228,7 @@ Automatic recall requires full-history Responses requests. Adaptive mode enables
 | Path | Purpose |
 |---|---|
 | `src/core/types.ts`, `config.ts` | Shared message, ledger, and statistics types. Explicit settings override environment variables, which override defaults. |
-| `src/core/tokens.ts`, `plan.ts`, `cards.ts` | Token estimates, fingerprints, engine selection, cut planning, failure diagnostics, and deterministic excerpts |
+| `src/core/tokens.ts`, `plan.ts`, `skeleton.ts`, `cards.ts` | Token estimates, fingerprints, engine selection, cut planning, multi-language skeletonization, failure diagnostics, and deterministic excerpts |
 | `src/core/cost.ts`, `auto-recall.ts` | Cost estimates, adaptive decisions, and identifier lookup |
 | `src/core/shadow.ts`, `archive-quota.ts`, `ledger.ts`, `engine.ts` | Private atomic backups, SHA-256 verification, rotation, replay, and usage tracking |
 | `src/core/stats-store.ts`, `diagnostics.ts`, `private-files.ts` | Serialized statistics updates, daily reason counts, private files and locking |

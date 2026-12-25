@@ -88,7 +88,7 @@ npm run pack:dsh
 
 - **桌面版**　在「插件 → 添加插件」粘贴 `packages/dsh-live-compact-pro` 的绝对目录，确认安装并启用。请保留该目录和编译产物。桌面版通过应用管理自己的 profile。
 - **本机商店**　在仓库根目录运行 `npm run market:dsh`。在「插件 → 实验性插件」开启自定义插件市场，然后在「发现 → 添加索引源」粘贴 `http://127.0.0.1:3437/index.json`，搜索 Live Compact Pro，点击安装并确认。端口被占用时用 `PORT=3438 npm run market:dsh`。安装后可移除本地索引并按 Ctrl+C 关闭服务。重新从本地索引下载安装需重新启动服务。
-- **命令行**　在仓库根目录执行 `dsh plugin --profile headless add "$PWD/.build/dsh/dsh-live-compact-pro-0.4.0.tgz"`。网页版把 headless 换成 web。
+- **命令行**　在仓库根目录执行 `dsh plugin --profile headless add "$PWD/.build/dsh/dsh-live-compact-pro-0.5.0.tgz"`。网页版把 headless 换成 web。
 
 三种方式任选一种。按 DSH 提示重启或重新加载。建议先开新会话试用，避免与其他自动压缩插件同时使用。插件保留 DSH 自带的压力保护和 `/compact`。
 
@@ -147,8 +147,13 @@ npm run pack:dsh
   config:
     minTokens: 20000
     # contextWindow: 1000000  # 默认由宿主提供
+    preserveThinking: true
+    compactAtTurnBoundary: true
     predictive: true
     autoRecall: true
+    structuredEncoding: false
+    workReminders: false
+    taskGuidance: false
     cooldownSteps: 10
     batchMinSavings: 8000
     keepRounds: 5  # 只能提高动态保护下限
@@ -174,6 +179,10 @@ npm run pack:dsh
 
 `npm run pack:dsh` 在 `.build/dsh/` 生成预编译的 npm 压缩包和 format 1 的 index.json。公开分发时先发布经过验证的压缩包，再将索引放到 HTTPS 静态地址，核对版本与发布时间。也可以按 [dshmarket 收录流程](https://dshmarket.com/zh/guides/publish-a-plugin/) 向社区目录提交包含 npm 包名、仓库子目录和双语简介的条目。构建、测试和启动本地索引均不会执行公开发布。
 
+## 0.5.0 更新
+
+默认升级为「保思考」压缩架构：优先原地瘦身单条 `tool/result` 并保留完整助手推理与工具调用，仅在无法满足最低净节省时回退到跨轮摘录卡。新增多语言代码/搜索/日志结构骨架与紧凑核心声明原行号内联，自动保护契约锚点文件及当前提问提及符号的定义文件。新增回合边界压缩（`compactAtTurnBoundary`，默认开启），非紧急时等待工具链结束再压缩，并对重复增量瘦身启用 `batchMinSavings` 门槛。用量锚点扣除瞬时思考 tokens，避免长思考虚高增长估值；`workReminders`、`taskGuidance` 与 `structuredEncoding` 默认关闭以降低上下文噪声。
+
 ## 0.4.0 更新
 
 新增四种压缩策略和按模型计价。保守模式在缓存失效后暂缓有损历史改写。改进跨文件绑定和快照恢复提示，减少重复的工作提醒。可按需启用状态推演预算和预留构建提醒。详见[回归结果](https://github.com/pgccc/live-compact/blob/main/docs/SIMULATION_100.md)。
@@ -186,7 +195,7 @@ npm run pack:dsh
 
 - **跨轮去重**。已答对的精确问题可以复用仍可见的原文。若后来答错或回答 `UNKNOWN`，用户再次提问时可以重新补回证据。
 - **共享召回额度**。来源卡额度不足时，已唯一核验的日志编号、源码原行和简单配置值可以使用同会话其他已核验可见卡的余额。每题 512 tokens、会话可见通知 4,096 tokens 的上限不变。插件不额外调用模型。
-- **按模型统计**。在设置页查看各模型的压缩批次和估算节省量，也可使用配套的 Node.js 命令行 `live-compact@1.2.0`。
+- **按模型统计**。在设置页查看各模型的压缩批次和估算节省量，也可使用配套的 Node.js 命令行 `live-compact@latest`。
 
 [长会话实验记录](https://github.com/pgccc/live-compact/blob/main/docs/DSH_STABILITY.md)分别列出真实问答、历史回放和模拟拒答后的证据送达率。
 
@@ -229,6 +238,8 @@ For verified literal answers, the plugin can reuse an identical visible notice a
 Pricing uses host metadata, then modelPrices overrides, then public references. The plugin never queries a local gateway for prices. When no price is available, a cloud session can defer a routine cut if it risks invalidating more than twice the tokens it would save. Short follow-ups can defer a costly rewrite until immediate or predicted window pressure requires space. Automatic notices include a verified card ID and keep tool metadata separate from the quoted source.
 
 Growth prediction is enabled by default. Use `predictive: false` for static scheduling. New cards can retain relevant tool lines for the pending question. Automatic evidence notices are on by default and persist in the conversation. Set `autoRecall: false` to disable them. Function questions can retrieve definitions and local dependencies from the same tool result. For structured answers, a short reminder about fields, nesting and types may follow the excerpt. When a plain function name is requested, it can label the outer declaration separately from the implementation. This hint uses the remaining budget and does not rewrite model output. The plugin counts pending messages once and applies a bounded allowance for input underestimation to new growth only. Only visible checkpoints with verified same-session tool ranges are eligible. The plugin limits notices to 512 tokens per question and 4,096 across visible notices. Each verified card contributes up to 1,024 tokens. Function implementations and uniquely verified log IDs, source lines and scalar settings can use spare credit from other visible, verified cards in the same session. An exact lookup needs a question ID to borrow. The full notice counts against the shared balance and the source card’s limit of one quarter of its savings. Optional hints and unverified excerpts cannot borrow. Changing only the optional guidance does not invalidate an earlier correct answer. For a verbatim request with one best matching declaration or assignment, the notice labels the target line. On the first lookup, a short excerpt may include the target and one neighboring declaration from the same tool output, up to 144 characters in total. When a visible notice already references that card, a separate excerpt can include up to two lines on each side, capped at 240 characters in total. For a single quoted Chinese event with one matching log record, the notice can point out the identifier field on that line. If the excerpt would exceed the budget or window limit, the plugin tries the target line alone. The stats command reports scheduling decisions and backup usage.
+
+Version 0.5.0 introduces thinking-preserving compaction by default: individual `tool/result` entries are slimmed in place with multi-language code/log skeletons and verbatim inlined compact declarations while keeping assistant messages and tool calls intact, falling back to multi-turn span cards only when needed. It adds turn-boundary scheduling (`compactAtTurnBoundary: true`), anchor and symbol-definition file protection, repeat incremental `batchMinSavings` gating, reasoning-token headroom normalization, and denoised defaults (`workReminders: false`, `taskGuidance: false`, `structuredEncoding: false`).
 
 Version 0.4.0 adds four strategies, per-model pricing and cache recovery protection for lossy history changes. Use `simulationOutputLimit` to opt into a larger allowance for state simulations. Only set `verificationAfterTools` when your host separately reserves a build action. The plugin leaves tool permissions and execution to the host.
 

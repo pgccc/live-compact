@@ -9,6 +9,9 @@ export const DEFAULT_CONFIG: LiveCompactConfig = {
   modelPrices: {},
   enabled: true,
   continuity: true,
+  preserveThinking: true,
+  compactAtTurnBoundary: true,
+  structuredEncoding: false,
   predictive: true,
   cooldownSteps: 10,
   batchMinSavings: 8_000,
@@ -94,6 +97,9 @@ export interface PartialConfigInput {
   modelPrices?: unknown;
   enabled?: unknown;
   continuity?: unknown;
+  preserveThinking?: unknown;
+  compactAtTurnBoundary?: unknown;
+  structuredEncoding?: unknown;
   predictive?: unknown;
   contextWindow?: unknown;
   cooldownSteps?: unknown;
@@ -177,6 +183,9 @@ export function resolveConfig(
     strategy,
     modelPrices: parseModelPrices(explicit.modelPrices ?? env.LIVE_COMPACT_MODEL_PRICES),
     continuity,
+    preserveThinking: parseBool(explicit.preserveThinking) ?? parseBool(env.LIVE_COMPACT_PRESERVE_THINKING) ?? DEFAULT_CONFIG.preserveThinking,
+    compactAtTurnBoundary: parseBool(explicit.compactAtTurnBoundary) ?? parseBool(env.LIVE_COMPACT_TURN_BOUNDARY) ?? DEFAULT_CONFIG.compactAtTurnBoundary,
+    structuredEncoding: parseBool(explicit.structuredEncoding) ?? parseBool(env.LIVE_COMPACT_STRUCTURED_ENCODING) ?? DEFAULT_CONFIG.structuredEncoding,
     predictive: parseBool(explicit.predictive) ?? parseBool(env.LIVE_COMPACT_PREDICTIVE) ?? DEFAULT_CONFIG.predictive,
     contextWindow: parsePositiveInt(explicit.contextWindow ?? env.LIVE_COMPACT_CONTEXT_WINDOW),
     cooldownSteps: parsePositiveInt(explicit.cooldownSteps ?? env.LIVE_COMPACT_COOLDOWN_STEPS) ?? DEFAULT_CONFIG.cooldownSteps,

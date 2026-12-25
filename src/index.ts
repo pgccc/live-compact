@@ -4,16 +4,20 @@ export { LiveCompactEngine } from "./core/engine.js";
 export {
   buildCard,
   buildSingleToolIngressCard,
+  buildSlimToolResult,
+  buildToolSkeleton,
   CHECKPOINT_MARK,
   CHECKPOINT_PREAMBLE,
   exitCodeOf,
   finishedToolRounds,
   formatShadowBackup,
   isCheckpointText,
+  isSlimmedText,
   isToolFailure,
   keptToolRounds,
   roundHasLongRead,
   selectNextCut,
+  SLIM_MARK,
 } from "./core/plan.js";
 export { ShadowStore, generateRefId, sanitizeSessionId } from "./core/shadow.js";
 export { estimateJsonTokens, estimateTextTokens, resolveEngineMode } from "./core/tokens.js";
